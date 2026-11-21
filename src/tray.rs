@@ -18,7 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::tray_icon::{self, TaskbarTheme};
+use crate::theme::Theme;
+use crate::tray_icon;
 
 const ICON_ID: u32 = 1;
 const CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -28,7 +29,7 @@ const TOOLTIP: &str = "Mosaic";
 /// Data owned by the tray window and freed when it is destroyed
 struct TrayState {
     icon: HICON,
-    theme: TaskbarTheme,
+    theme: Theme,
     taskbar_created: u32,
 }
 
@@ -49,7 +50,7 @@ pub fn create() -> Result<()> {
             return Err(windows::core::Error::from_thread());
         }
 
-        let theme = TaskbarTheme::current();
+        let theme = Theme::taskbar();
         let state = Box::new(TrayState {
             icon: tray_icon::create(theme)?,
             theme,
@@ -109,7 +110,7 @@ fn add_icon(window: HWND, icon: HICON) {
 
 /// Redraws the icon if the taskbar's light or dark mode has changed
 fn refresh_icon(window: HWND, state: &mut TrayState) {
-    let theme = TaskbarTheme::current();
+    let theme = Theme::taskbar();
     if theme == state.theme {
         return;
     }

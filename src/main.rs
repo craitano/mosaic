@@ -3,6 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod single_instance;
+mod switcher;
+mod theme;
 mod tray;
 mod tray_icon;
 mod window_list;
@@ -26,6 +28,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     tray::create()?;
+    switcher::create()?;
     run_message_loop();
     Ok(())
 }

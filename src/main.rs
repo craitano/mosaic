@@ -5,6 +5,7 @@
 mod single_instance;
 mod switcher;
 mod theme;
+mod thumbnails;
 mod tray;
 mod tray_icon;
 mod window_list;

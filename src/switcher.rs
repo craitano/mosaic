@@ -1,5 +1,6 @@
 //! The switcher window, opened for now by a temporary developer hotkey
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -14,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE,
 };
@@ -27,12 +29,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use crate::theme::Theme;
+use crate::thumbnails::{self, Thumbnail};
+use crate::window_list;
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_KEY: u32 = 'K' as u32;
 const HOTKEY_NAME: &str = "Ctrl+Alt+K";
 const SIZE_NUMERATOR: i32 = 3;
 const SIZE_DENOMINATOR: i32 = 5;
+const DEFAULT_DPI: i32 = 96;
+const PADDING: i32 = 24;
+const GAP: i32 = 16;
+
+thread_local! {
+    static THUMBNAILS: RefCell<Vec<Thumbnail>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Creates the hidden switcher window and registers its hotkey
 pub fn create() -> Result<()> {
@@ -144,13 +155,14 @@ fn toggle(window: HWND) {
 
 /// Shows the window centered on the monitor of the focused window
 fn show(window: HWND) {
-    let Some(work_area) = focused_work_area() else {
+    let Some((work_area, dpi)) = focused_monitor() else {
         return;
     };
     let dark_mode = BOOL::from(Theme::apps() == Theme::Dark);
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
 
     let area = centered_rect(work_area);
+    show_thumbnails(window, area, dpi);
     // SAFETY: `window` is live, and these calls take no pointers
     unsafe {
         let _ = SetWindowPos(
@@ -166,24 +178,50 @@ fn show(window: HWND) {
     }
 }
 
-/// Hides the window
+/// Fills the switcher, placed at `area`, with a live thumbnail of each switchable window
+fn show_thumbnails(window: HWND, area: RECT, dpi: i32) {
+    let sources = window_list::switchable_windows().unwrap_or_default();
+    let padding = PADDING * dpi / DEFAULT_DPI;
+    // Thumbnails are placed relative to the switcher, not the screen
+    let inside = RECT {
+        left: padding,
+        top: padding,
+        right: area.right - area.left - padding,
+        bottom: area.bottom - area.top - padding,
+    };
+    let cells = thumbnails::grid(sources.len(), inside, GAP * dpi / DEFAULT_DPI);
+    let shown = sources
+        .into_iter()
+        .zip(cells)
+        .filter_map(|(source, cell)| Thumbnail::show(window, source, cell).ok())
+        .collect();
+    THUMBNAILS.with_borrow_mut(|thumbnails| *thumbnails = shown);
+}
+
+/// Hides the window and its thumbnails
 fn hide(window: HWND) {
     // SAFETY: this call takes only a window handle
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    THUMBNAILS.with_borrow_mut(Vec::clear);
 }
 
-/// Returns the usable area of the monitor holding the focused window
-fn focused_work_area() -> Option<RECT> {
+/// Returns the usable area and scale of the monitor holding the focused window
+fn focused_monitor() -> Option<(RECT, i32)> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: `info` outlives the call, and `cbSize` is set
-    let found = unsafe {
+    let mut dpi = DEFAULT_DPI as u32;
+    let mut vertical_dpi = 0;
+    // SAFETY: `info` and the DPI values outlive the calls, and `cbSize` is set
+    unsafe {
         let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info).as_bool()
-    };
-    found.then_some(info.rcWork)
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical_dpi);
+    }
+    Some((info.rcWork, dpi as i32))
 }
 
 /// Centers the window in an area, sized in proportion to it

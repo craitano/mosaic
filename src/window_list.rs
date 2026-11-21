@@ -32,24 +32,37 @@ struct ProcessInfo {
     administrator: bool,
 }
 
+/// Returns the windows Mosaic would show, frontmost first
+pub fn switchable_windows() -> Result<Vec<HWND>> {
+    let desktops = desktop_manager()?;
+    let windows = top_level_windows()?;
+    Ok(windows
+        .into_iter()
+        .filter(|&window| is_switchable(window, &desktops))
+        .collect())
+}
+
 /// Prints one line for each window Mosaic would show
 pub fn print_windows() -> Result<()> {
-    // SAFETY: COM is initialized on this thread before the manager is created
-    let desktops: IVirtualDesktopManager = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)?
-    };
-
+    let desktops = desktop_manager()?;
     println!(
         "{:<24} {:<9} {:<9} {:<9} {:<5} TITLE",
         "APP", "MONITOR", "MINIMIZED", "DESKTOP", "ADMIN"
     );
-    for window in top_level_windows()? {
-        if is_switchable(window, &desktops) {
-            print_window_details(window, &desktops);
-        }
+    for window in switchable_windows()? {
+        print_window_details(window, &desktops);
     }
     Ok(())
+}
+
+/// Creates the object that reports which virtual desktop a window is on
+fn desktop_manager() -> Result<IVirtualDesktopManager> {
+    // SAFETY: COM is initialized on this thread before the manager is created, and repeat
+    // initializations on the same thread are harmless
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)
+    }
 }
 
 /// Prints one window's details as a row of the table

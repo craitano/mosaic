@@ -28,12 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
-use crate::painter::{Painter, Scene};
+use crate::painter::{Icon, Label, Painter, Scene, TextStyle};
 use crate::palette::Palette;
 use crate::shelves::{self, Layout, Rect};
 use crate::theme::Theme;
 use crate::thumbnails::Thumbnail;
-use crate::window_list;
+use crate::window_list::{self, App};
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_KEY: u32 = 'K' as u32;
@@ -44,6 +44,11 @@ const PADDING: f32 = 20.0;
 const BOTTOM_BAR_HEIGHT: f32 = 54.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
+const HEADER_GAP: f32 = 6.0;
+const ICON_SIZE: f32 = 16.0;
+const GROUP_NUMBER_SIZE: f32 = 16.0;
+// Number keys can only reach the first nine groups
+const NUMBERED_GROUPS: usize = 9;
 
 /// What the switcher is showing while it is open
 #[derive(Default)]
@@ -176,7 +181,7 @@ fn show(window: HWND) {
 
     let scale = dpi / DEFAULT_DPI;
     let apps = window_list::windows_by_app().unwrap_or_default();
-    let window_counts: Vec<usize> = apps.iter().map(Vec::len).collect();
+    let window_counts: Vec<usize> = apps.iter().map(|app| app.windows.len()).collect();
     let (max_width, max_height) = layout_space(work_area, scale);
     let layout = shelves::layout(&window_counts, max_width, max_height);
     let area = centered_rect(
@@ -186,7 +191,7 @@ fn show(window: HWND) {
     );
 
     let thumbnails = show_thumbnails(window, &apps, &layout, scale);
-    let scene = Some(scene(&layout, theme, dpi));
+    let scene = Some(scene(&layout, apps, theme, dpi));
     STATE.with_borrow_mut(|state| {
         state.thumbnails = thumbnails;
         state.scene = scene;
@@ -219,14 +224,9 @@ fn layout_space(work_area: RECT, scale: f32) -> (f32, f32) {
 }
 
 /// Shows a live thumbnail of each window in its tile
-fn show_thumbnails(
-    window: HWND,
-    apps: &[Vec<HWND>],
-    layout: &Layout,
-    scale: f32,
-) -> Vec<Thumbnail> {
+fn show_thumbnails(window: HWND, apps: &[App], layout: &Layout, scale: f32) -> Vec<Thumbnail> {
     let tiles = layout.groups.iter().flat_map(|group| &group.tiles);
-    let sources = apps.iter().flatten();
+    let sources = apps.iter().flat_map(|app| &app.windows);
     sources
         .zip(tiles)
         .filter_map(|(&source, &tile)| {
@@ -236,8 +236,8 @@ fn show_thumbnails(
         .collect()
 }
 
-/// Describes the group backgrounds and thumbnail backings to draw for a layout
-fn scene(layout: &Layout, theme: Theme, dpi: f32) -> Scene {
+/// Describes the group backgrounds, thumbnail backings, text and icons to draw for a layout
+fn scene(layout: &Layout, apps: Vec<App>, theme: Theme, dpi: f32) -> Scene {
     let groups = layout.groups.iter();
     let tiles = layout.groups.iter().flat_map(|group| &group.tiles);
     Scene {
@@ -247,7 +247,81 @@ fn scene(layout: &Layout, theme: Theme, dpi: f32) -> Scene {
         thumbnails: tiles
             .map(|&tile| place(shelves::thumbnail_area(tile)))
             .collect(),
+        labels: labels(layout, &apps),
+        icons: icons(layout, apps),
     }
+}
+
+/// Splits `width` off the left of a group header, returning that part and shrinking the rest
+fn take_left(header: &mut Rect, width: f32) -> Rect {
+    let taken = Rect { width, ..*header };
+    header.x += width + HEADER_GAP;
+    header.width -= width + HEADER_GAP;
+    taken
+}
+
+/// Splits a square for the group's number off the right of its header, centered in its height
+fn take_number(header: &mut Rect) -> Rect {
+    header.width -= GROUP_NUMBER_SIZE + HEADER_GAP;
+    Rect {
+        x: header.right() + HEADER_GAP,
+        y: header.y + (header.height - GROUP_NUMBER_SIZE) / 2.0,
+        width: GROUP_NUMBER_SIZE,
+        height: GROUP_NUMBER_SIZE,
+    }
+}
+
+/// Places each app's icon at the start of its group's header, centered in its height
+fn icons(layout: &Layout, apps: Vec<App>) -> Vec<Icon> {
+    let groups = layout.groups.iter().zip(apps);
+    groups
+        .filter_map(|(group, app)| {
+            let mut header = place(group.header);
+            let slot = take_left(&mut header, ICON_SIZE);
+            Some(Icon {
+                image: app.icon?,
+                area: Rect {
+                    y: slot.y + (slot.height - ICON_SIZE) / 2.0,
+                    height: ICON_SIZE,
+                    ..slot
+                },
+            })
+        })
+        .collect()
+}
+
+/// Describes each group's app name and number, and each window's title above its thumbnail
+fn labels(layout: &Layout, apps: &[App]) -> Vec<Label> {
+    let mut labels = Vec::new();
+    for (index, (group, app)) in layout.groups.iter().zip(apps).enumerate() {
+        let mut header = place(group.header);
+        if index < NUMBERED_GROUPS {
+            labels.push(Label {
+                text: (index + 1).to_string(),
+                area: take_number(&mut header),
+                style: TextStyle::GroupNumber,
+            });
+        }
+        if app.icon.is_some() {
+            take_left(&mut header, ICON_SIZE);
+        }
+        labels.push(Label {
+            text: app.name.clone(),
+            area: header,
+            style: TextStyle::GroupName,
+        });
+
+        for (&tile, &window) in group.tiles.iter().zip(&app.windows) {
+            if let Some(caption) = shelves::caption_area(tile) {
+                labels.push(Label {
+                    text: window_list::window_title(window),
+                    area: place(caption),
+                    style: TextStyle::Title,
+                });
+            }
+        }
+    }
+    labels
 }
 
 /// Moves a layout rectangle to its place inside the switcher's padding

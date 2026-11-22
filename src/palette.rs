@@ -1,0 +1,50 @@
+//! The colors the switcher is drawn with
+
+use crate::theme::Theme;
+
+// Written as 0xRRGGBBAA, like a CSS hex color with opacity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color(pub u32);
+
+impl Color {
+    /// Returns the red, green, blue and opacity parts, each between 0 and 255
+    pub const fn parts(self) -> [u8; 4] {
+        self.0.to_be_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub group_background: Color,
+    pub thumbnail_backing: Color,
+}
+
+impl Palette {
+    pub const DARK: Self = Self {
+        group_background: Color(0xFFFFFF11),
+        thumbnail_backing: Color(0x00000047),
+    };
+
+    pub const LIGHT: Self = Self {
+        group_background: Color(0x0000000D),
+        thumbnail_backing: Color(0x00000014),
+    };
+
+    /// Returns the default palette for a Windows color mode
+    pub fn default_for(theme: Theme) -> Self {
+        match theme {
+            Theme::Dark => Self::DARK,
+            Theme::Light => Self::LIGHT,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hex_color_splits_into_red_green_blue_and_opacity() {
+        assert_eq!(Color(0x60CDFF80).parts(), [0x60, 0xCD, 0xFF, 0x80]);
+    }
+}

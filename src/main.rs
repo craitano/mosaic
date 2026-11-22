@@ -2,6 +2,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod painter;
+mod palette;
+mod shelves;
 mod single_instance;
 mod switcher;
 mod theme;

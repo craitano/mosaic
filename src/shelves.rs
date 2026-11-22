@@ -406,6 +406,14 @@ pub fn thumbnail_area(tile: Rect) -> Rect {
     }
 }
 
+/// Returns the strip above a tile's thumbnail, or nothing if the tile is too narrow for text
+pub fn caption_area(tile: Rect) -> Option<Rect> {
+    (tile.width >= WIDE_CAPTION_MIN_WIDTH).then(|| Rect {
+        height: caption_height(tile.width),
+        ..tile
+    })
+}
+
 /// Returns the height of a tile: its caption plus a landscape thumbnail
 fn tile_height(tile_width: f32) -> f32 {
     (tile_width / THUMBNAIL_ASPECT).round() + caption_height(tile_width)
@@ -467,6 +475,25 @@ mod tests {
             && inner.y >= outer.y
             && inner.right() <= outer.right()
             && inner.bottom() <= outer.bottom()
+    }
+
+    #[test]
+    fn a_caption_sits_above_the_thumbnail_on_roomy_tiles_only() {
+        let roomy = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 145.0,
+        };
+        let caption = caption_area(roomy).unwrap();
+        assert_eq!(caption.bottom(), thumbnail_area(roomy).y);
+        assert_eq!((caption.x, caption.width), (roomy.x, roomy.width));
+
+        let narrow = Rect {
+            width: 100.0,
+            ..roomy
+        };
+        assert_eq!(caption_area(narrow), None);
     }
 
     #[test]

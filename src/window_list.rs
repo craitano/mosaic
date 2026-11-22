@@ -24,11 +24,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR, Result};
 
+use crate::app_info::{self, AppIcon};
+
 const FRAME_HOST: &str = "ApplicationFrameHost";
+const UNKNOWN_APP: &str = "unknown";
 
 /// The details Mosaic shows about a window's process
 struct ProcessInfo {
     app: String,
+    path: Option<String>,
     administrator: bool,
 }
 
@@ -42,17 +46,34 @@ pub fn switchable_windows() -> Result<Vec<HWND>> {
         .collect())
 }
 
+pub struct App {
+    pub name: String,
+    pub icon: Option<AppIcon>,
+    pub windows: Vec<HWND>,
+}
+
 /// Returns the windows Mosaic would show, grouped by app in frontmost-first order
-pub fn windows_by_app() -> Result<Vec<Vec<HWND>>> {
+pub fn windows_by_app() -> Result<Vec<App>> {
     let windows = switchable_windows()?;
-    let apps = windows
-        .into_iter()
-        .map(|window| (process_info(app_process_id(window)).app, window));
-    Ok(group_in_order(apps))
+    let by_program = windows.into_iter().map(|window| {
+        let process = process_info(app_process_id(window));
+        ((process.app, process.path), window)
+    });
+    let apps = group_in_order(by_program).into_iter();
+    Ok(apps
+        .map(|((program, path), windows)| {
+            let path = path.as_deref();
+            App {
+                name: path.and_then(app_info::display_name).unwrap_or(program),
+                icon: path.and_then(app_info::icon),
+                windows,
+            }
+        })
+        .collect())
 }
 
 /// Groups values that share a key, ordering groups and values by first appearance
-fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Vec<Vec<V>> {
+fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Vec<(K, Vec<V>)> {
     let mut groups: Vec<(K, Vec<V>)> = Vec::new();
     for (key, value) in pairs {
         match groups.iter_mut().find(|(existing, _)| *existing == key) {
@@ -60,7 +81,7 @@ fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> V
             None => groups.push((key, vec![value])),
         }
     }
-    groups.into_iter().map(|(_, values)| values).collect()
+    groups
 }
 
 /// Prints one line for each window Mosaic would show
@@ -208,7 +229,7 @@ fn desktop_label(window: HWND, desktops: &IVirtualDesktopManager) -> String {
 }
 
 /// Returns the window's title, which is empty if it has none
-fn window_title(window: HWND) -> String {
+pub fn window_title(window: HWND) -> String {
     // SAFETY: the buffer outlives the call, and its slice gives Windows the length
     unsafe {
         let length = GetWindowTextLengthW(window);
@@ -272,12 +293,17 @@ fn process_info(process_id: u32) -> ProcessInfo {
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) else {
             return ProcessInfo {
-                app: "unknown".to_string(),
+                app: UNKNOWN_APP.to_string(),
+                path: None,
                 administrator: true,
             };
         };
+        let path = process_path(process);
         let info = ProcessInfo {
-            app: process_name(process),
+            app: path
+                .as_deref()
+                .map_or(UNKNOWN_APP.to_string(), program_name),
+            path,
             administrator: is_elevated(process),
         };
         let _ = CloseHandle(process);
@@ -285,8 +311,8 @@ fn process_info(process_id: u32) -> ProcessInfo {
     }
 }
 
-/// Returns the process's executable name without its extension
-fn process_name(process: HANDLE) -> String {
+/// Returns the full path of the process's program file
+fn process_path(process: HANDLE) -> Option<String> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     // SAFETY: `length` holds the size of `buffer`, and both outlive the call
@@ -298,13 +324,16 @@ fn process_name(process: HANDLE) -> String {
             &mut length,
         )
     };
-    if result.is_err() {
-        return "unknown".to_string();
-    }
-    let path = String::from_utf16_lossy(&buffer[..length as usize]);
-    Path::new(&path)
+    result
+        .is_ok()
+        .then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+/// Returns a program file's name without its folder or extension
+fn program_name(path: &str) -> String {
+    Path::new(path)
         .file_stem()
-        .map_or("unknown".to_string(), |stem| {
+        .map_or(UNKNOWN_APP.to_string(), |stem| {
             stem.to_string_lossy().into_owned()
         })
 }
@@ -347,7 +376,14 @@ mod tests {
             ("spotify", 4),
             ("chrome", 5),
         ];
-        assert_eq!(group_in_order(windows), [vec![1, 3], vec![2, 5], vec![4]]);
+        assert_eq!(
+            group_in_order(windows),
+            [
+                ("code", vec![1, 3]),
+                ("chrome", vec![2, 5]),
+                ("spotify", vec![4])
+            ]
+        );
     }
 
     #[test]

@@ -17,17 +17,23 @@ impl Color {
 pub struct Palette {
     pub group_background: Color,
     pub thumbnail_backing: Color,
+    pub text: Color,
+    pub secondary_text: Color,
 }
 
 impl Palette {
     pub const DARK: Self = Self {
         group_background: Color(0xFFFFFF11),
         thumbnail_backing: Color(0x00000047),
+        text: Color(0xF3F4F6FF),
+        secondary_text: Color(0xB9BDC7FF),
     };
 
     pub const LIGHT: Self = Self {
         group_background: Color(0x0000000D),
         thumbnail_backing: Color(0x00000014),
+        text: Color(0x1B1D23FF),
+        secondary_text: Color(0x565C69FF),
     };
 
     /// Returns the default palette for a Windows color mode

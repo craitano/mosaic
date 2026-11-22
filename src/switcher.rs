@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow,
+    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -23,26 +23,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetForegroundWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
     IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MessageBoxW, RegisterClassW, SW_HIDE,
     SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WNDCLASSW, WS_CAPTION,
+    WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_CAPTION,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
+use crate::painter::{Painter, Scene};
+use crate::palette::Palette;
+use crate::shelves::{self, Layout, Rect};
 use crate::theme::Theme;
-use crate::thumbnails::{self, Thumbnail};
+use crate::thumbnails::Thumbnail;
 use crate::window_list;
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_KEY: u32 = 'K' as u32;
 const HOTKEY_NAME: &str = "Ctrl+Alt+K";
-const SIZE_NUMERATOR: i32 = 3;
-const SIZE_DENOMINATOR: i32 = 5;
-const DEFAULT_DPI: i32 = 96;
-const PADDING: i32 = 24;
-const GAP: i32 = 16;
+const DEFAULT_DPI: f32 = 96.0;
+const PADDING: f32 = 20.0;
+// Kept free for the bar that will show the selected window's details
+const BOTTOM_BAR_HEIGHT: f32 = 54.0;
+const MAX_WIDTH_SHARE: f32 = 0.92;
+const MAX_HEIGHT_SHARE: f32 = 0.88;
+
+/// What the switcher is showing while it is open
+#[derive(Default)]
+struct State {
+    thumbnails: Vec<Thumbnail>,
+    scene: Option<Scene>,
+    painter: Option<Painter>,
+}
 
 thread_local! {
-    static THUMBNAILS: RefCell<Vec<Thumbnail>> = const { RefCell::new(Vec::new()) };
+    static STATE: RefCell<State> = RefCell::default();
 }
 
 /// Creates the hidden switcher window and registers its hotkey
@@ -158,11 +170,27 @@ fn show(window: HWND) {
     let Some((work_area, dpi)) = focused_monitor() else {
         return;
     };
-    let dark_mode = BOOL::from(Theme::apps() == Theme::Dark);
+    let theme = Theme::apps();
+    let dark_mode = BOOL::from(theme == Theme::Dark);
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
 
-    let area = centered_rect(work_area);
-    show_thumbnails(window, area, dpi);
+    let scale = dpi / DEFAULT_DPI;
+    let apps = window_list::windows_by_app().unwrap_or_default();
+    let window_counts: Vec<usize> = apps.iter().map(Vec::len).collect();
+    let (max_width, max_height) = layout_space(work_area, scale);
+    let layout = shelves::layout(&window_counts, max_width, max_height);
+    let area = centered_rect(
+        work_area,
+        ((layout.width + PADDING * 2.0) * scale).ceil() as i32,
+        ((layout.height + PADDING * 2.0) * scale).ceil() as i32,
+    );
+
+    let thumbnails = show_thumbnails(window, &apps, &layout, scale);
+    let scene = Some(scene(&layout, theme, dpi));
+    STATE.with_borrow_mut(|state| {
+        state.thumbnails = thumbnails;
+        state.scene = scene;
+    });
     // SAFETY: `window` is live, and these calls take no pointers
     unsafe {
         let _ = SetWindowPos(
@@ -174,39 +202,99 @@ fn show(window: HWND) {
             area.bottom - area.top,
             SWP_SHOWWINDOW,
         );
+        // The window keeps its last drawing when its size is unchanged
+        let _ = InvalidateRect(Some(window), None, true);
         let _ = SetForegroundWindow(window);
     }
 }
 
-/// Fills the switcher, placed at `area`, with a live thumbnail of each switchable window
-fn show_thumbnails(window: HWND, area: RECT, dpi: i32) {
-    let sources = window_list::switchable_windows().unwrap_or_default();
-    let padding = PADDING * dpi / DEFAULT_DPI;
-    // Thumbnails are placed relative to the switcher, not the screen
-    let inside = RECT {
-        left: padding,
-        top: padding,
-        right: area.right - area.left - padding,
-        bottom: area.bottom - area.top - padding,
-    };
-    let cells = thumbnails::grid(sources.len(), inside, GAP * dpi / DEFAULT_DPI);
-    let shown = sources
-        .into_iter()
-        .zip(cells)
-        .filter_map(|(source, cell)| Thumbnail::show(window, source, cell).ok())
-        .collect();
-    THUMBNAILS.with_borrow_mut(|thumbnails| *thumbnails = shown);
+/// Returns the largest size groups may take on a monitor, in device-independent pixels
+fn layout_space(work_area: RECT, scale: f32) -> (f32, f32) {
+    let width = (work_area.right - work_area.left) as f32 / scale;
+    let height = (work_area.bottom - work_area.top) as f32 / scale;
+    (
+        width * MAX_WIDTH_SHARE - PADDING * 2.0,
+        height * MAX_HEIGHT_SHARE - PADDING * 2.0 - BOTTOM_BAR_HEIGHT,
+    )
+}
+
+/// Shows a live thumbnail of each window in its tile
+fn show_thumbnails(
+    window: HWND,
+    apps: &[Vec<HWND>],
+    layout: &Layout,
+    scale: f32,
+) -> Vec<Thumbnail> {
+    let tiles = layout.groups.iter().flat_map(|group| &group.tiles);
+    let sources = apps.iter().flatten();
+    sources
+        .zip(tiles)
+        .filter_map(|(&source, &tile)| {
+            let area = to_pixels(place(shelves::thumbnail_area(tile)), scale);
+            Thumbnail::show(window, source, area).ok()
+        })
+        .collect()
+}
+
+/// Describes the group backgrounds and thumbnail backings to draw for a layout
+fn scene(layout: &Layout, theme: Theme, dpi: f32) -> Scene {
+    let groups = layout.groups.iter();
+    let tiles = layout.groups.iter().flat_map(|group| &group.tiles);
+    Scene {
+        palette: Palette::default_for(theme),
+        dpi,
+        groups: groups.map(|group| place(group.area)).collect(),
+        thumbnails: tiles
+            .map(|&tile| place(shelves::thumbnail_area(tile)))
+            .collect(),
+    }
+}
+
+/// Moves a layout rectangle to its place inside the switcher's padding
+fn place(area: Rect) -> Rect {
+    area.offset(PADDING, PADDING)
+}
+
+/// Converts a rectangle from device-independent pixels to the monitor's pixels
+fn to_pixels(area: Rect, scale: f32) -> RECT {
+    RECT {
+        left: (area.x * scale).round() as i32,
+        top: (area.y * scale).round() as i32,
+        right: (area.right() * scale).round() as i32,
+        bottom: (area.bottom() * scale).round() as i32,
+    }
+}
+
+/// Draws the switcher's contents
+fn paint(window: HWND) {
+    STATE.with_borrow_mut(|state| {
+        if state.painter.is_none() {
+            state.painter = Painter::new(window).ok();
+        }
+        let (Some(painter), Some(scene)) = (&state.painter, &state.scene) else {
+            return;
+        };
+        if painter.paint(scene).is_err() {
+            // Dropping the painter makes the next paint start with a fresh one
+            state.painter = None;
+        }
+    });
+    // SAFETY: this call takes only a window handle
+    let _ = unsafe { ValidateRect(Some(window), None) };
 }
 
 /// Hides the window and its thumbnails
 fn hide(window: HWND) {
     // SAFETY: this call takes only a window handle
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
-    THUMBNAILS.with_borrow_mut(Vec::clear);
+    STATE.with_borrow_mut(|state| {
+        state.thumbnails.clear();
+        state.scene = None;
+    });
 }
 
-/// Returns the usable area and scale of the monitor holding the focused window
-fn focused_monitor() -> Option<(RECT, i32)> {
+/// Returns the usable area and DPI of the monitor holding the focused window
+fn focused_monitor() -> Option<(RECT, f32)> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -221,15 +309,15 @@ fn focused_monitor() -> Option<(RECT, i32)> {
         }
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical_dpi);
     }
-    Some((info.rcWork, dpi as i32))
+    Some((info.rcWork, dpi as f32))
 }
 
-/// Centers the window in an area, sized in proportion to it
-fn centered_rect(area: RECT) -> RECT {
+/// Centers a window of the given size in an area, shrinking it to the area if needed
+fn centered_rect(area: RECT, width: i32, height: i32) -> RECT {
     let area_width = area.right - area.left;
     let area_height = area.bottom - area.top;
-    let width = area_width * SIZE_NUMERATOR / SIZE_DENOMINATOR;
-    let height = area_height * SIZE_NUMERATOR / SIZE_DENOMINATOR;
+    let width = width.min(area_width);
+    let height = height.min(area_height);
     let left = area.left + (area_width - width) / 2;
     let top = area.top + (area_height - height) / 2;
     RECT {
@@ -250,6 +338,7 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_NCCALCSIZE if wparam.0 != 0 => {}
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
+        WM_PAINT => paint(window),
         WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => toggle(window),
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => hide(window),
         // Without focus Esc can't reach the window, so it must not stay on screen
@@ -276,19 +365,36 @@ mod tests {
 
     #[test]
     fn centers_on_a_landscape_monitor() {
-        let centered = centered_rect(rect(0, 0, 1920, 1040));
+        let centered = centered_rect(rect(0, 0, 1920, 1040), 1152, 624);
         assert_eq!(centered, rect(384, 208, 1536, 832));
     }
 
     #[test]
-    fn centers_on_a_portrait_monitor() {
-        let centered = centered_rect(rect(0, 0, 1440, 2520));
-        assert_eq!(centered, rect(288, 504, 1152, 2016));
+    fn centers_on_a_monitor_left_of_and_above_the_primary() {
+        let centered = centered_rect(rect(-2560, -300, 0, 1100), 1536, 840);
+        assert_eq!(centered, rect(-2048, -20, -512, 820));
     }
 
     #[test]
-    fn centers_on_a_monitor_left_of_and_above_the_primary() {
-        let centered = centered_rect(rect(-2560, -300, 0, 1100));
-        assert_eq!(centered, rect(-2048, -20, -512, 820));
+    fn a_window_larger_than_the_monitor_shrinks_to_it() {
+        let centered = centered_rect(rect(0, 0, 1440, 2520), 2000, 3000);
+        assert_eq!(centered, rect(0, 0, 1440, 2520));
+    }
+
+    #[test]
+    fn layout_space_leaves_room_around_the_groups_and_for_the_bar() {
+        let (width, height) = layout_space(rect(0, 0, 3000, 1500), 1.5);
+        assert_eq!((width, height), (1800.0, 786.0));
+    }
+
+    #[test]
+    fn pixels_scale_with_the_monitor() {
+        let area = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 101.0,
+            height: 50.0,
+        };
+        assert_eq!(to_pixels(area, 1.5), rect(15, 30, 167, 105));
     }
 }

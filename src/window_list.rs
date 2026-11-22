@@ -42,6 +42,27 @@ pub fn switchable_windows() -> Result<Vec<HWND>> {
         .collect())
 }
 
+/// Returns the windows Mosaic would show, grouped by app in frontmost-first order
+pub fn windows_by_app() -> Result<Vec<Vec<HWND>>> {
+    let windows = switchable_windows()?;
+    let apps = windows
+        .into_iter()
+        .map(|window| (process_info(app_process_id(window)).app, window));
+    Ok(group_in_order(apps))
+}
+
+/// Groups values that share a key, ordering groups and values by first appearance
+fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Vec<Vec<V>> {
+    let mut groups: Vec<(K, Vec<V>)> = Vec::new();
+    for (key, value) in pairs {
+        match groups.iter_mut().find(|(existing, _)| *existing == key) {
+            Some((_, values)) => values.push(value),
+            None => groups.push((key, vec![value])),
+        }
+    }
+    groups.into_iter().map(|(_, values)| values).collect()
+}
+
 /// Prints one line for each window Mosaic would show
 pub fn print_windows() -> Result<()> {
     let desktops = desktop_manager()?;
@@ -310,5 +331,28 @@ fn is_elevated(process: HANDLE) -> bool {
         );
         let _ = CloseHandle(token);
         result.is_ok() && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_keep_the_order_their_apps_first_appear() {
+        let windows = [
+            ("code", 1),
+            ("chrome", 2),
+            ("code", 3),
+            ("spotify", 4),
+            ("chrome", 5),
+        ];
+        assert_eq!(group_in_order(windows), [vec![1, 3], vec![2, 5], vec![4]]);
+    }
+
+    #[test]
+    fn no_windows_make_no_groups() {
+        let windows: [(&str, i32); 0] = [];
+        assert!(group_in_order(windows).is_empty());
     }
 }

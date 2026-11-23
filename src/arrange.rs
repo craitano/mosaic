@@ -21,6 +21,8 @@ const BAR_ICON_GAP: f32 = 10.0;
 const HEADER_GAP: f32 = 6.0;
 const ICON_SIZE: f32 = 16.0;
 const GROUP_NUMBER_SIZE: f32 = 16.0;
+// How much of its size a thumbnail keeps while its tile is pressed
+pub const PRESSED_SCALE: f32 = 0.96;
 // Number keys can only reach the first nine groups
 const NUMBERED_GROUPS: usize = 9;
 
@@ -67,6 +69,8 @@ pub struct Arrangement {
     pub icons: Vec<Icon>,
     pub tiles: Vec<Tile>,
     pub selected: usize,
+    pub hovered: Option<usize>,
+    pub pressed: bool,
     bar_area: Rect,
 }
 
@@ -75,6 +79,37 @@ impl Arrangement {
     pub fn select(&mut self, index: usize) {
         if index < self.tiles.len() {
             self.selected = index;
+        }
+    }
+
+    /// Records which tile the pointer is over and whether its button is held, returning whether
+    /// either changed
+    pub fn point_at(&mut self, tile: Option<usize>, pressed: bool) -> bool {
+        let changed = (self.hovered, self.pressed) != (tile, pressed);
+        self.hovered = tile;
+        self.pressed = pressed;
+        changed
+    }
+
+    /// Returns the tile the button is being held on
+    pub fn pressed_tile(&self) -> Option<usize> {
+        self.hovered.filter(|_| self.pressed)
+    }
+
+    /// Returns the tile at a point, or nothing if the point is between tiles
+    pub fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.tiles
+            .iter()
+            .position(|tile| self.pointer_area(tile).contains_point(x, y))
+    }
+
+    /// Returns the area that reacts to the pointer for a tile: the tile itself, or its whole
+    /// group when it is the group's only window
+    pub fn pointer_area(&self, tile: &Tile) -> Rect {
+        let windows_in_group = self.tiles.iter().filter(|other| other.group == tile.group);
+        match self.groups.get(tile.group) {
+            Some(&group) if windows_in_group.count() == 1 => group,
+            _ => tile.area,
         }
     }
 
@@ -147,6 +182,8 @@ pub fn arrange(
         icons,
         tiles: tiles(&layout, apps),
         selected: 0,
+        hovered: None,
+        pressed: false,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }
 }
@@ -252,6 +289,32 @@ mod tests {
     fn no_windows_leave_nothing_selected() {
         let arrangement = arrange(&[], 1200.0, 700.0, Theme::Dark, 96.0);
         assert!(arrangement.selected_tile().is_none() && arrangement.bar().is_none());
+    }
+
+    #[test]
+    fn a_point_finds_the_tile_under_it() {
+        let arrangement = arrange(&[app(2), app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let second = arrangement.tiles[1].area;
+        let inside = (second.x + second.width / 2.0, second.bottom() - 1.0);
+        assert_eq!(arrangement.tile_at(inside.0, inside.1), Some(1));
+        assert_eq!(arrangement.tile_at(second.x - 1.0, inside.1), None);
+        assert_eq!(arrangement.tile_at(1.0, 1.0), None);
+
+        let alone = arrangement.groups[1];
+        assert_eq!(arrangement.tile_at(alone.x + 1.0, alone.y + 1.0), Some(2));
+        let shared = arrangement.groups[0];
+        assert_eq!(arrangement.tile_at(shared.x + 1.0, shared.y + 1.0), None);
+    }
+
+    #[test]
+    fn pointing_reports_only_real_changes() {
+        let mut arrangement = arrange(&[app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
+        assert!(arrangement.point_at(Some(1), false));
+        assert!(!arrangement.point_at(Some(1), false));
+        assert_eq!(arrangement.pressed_tile(), None);
+        assert!(arrangement.point_at(Some(1), true));
+        assert_eq!(arrangement.pressed_tile(), Some(1));
+        assert!(arrangement.point_at(None, false));
     }
 
     #[test]

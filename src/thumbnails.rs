@@ -9,25 +9,41 @@ use windows::Win32::Graphics::Dwm::{
 use windows::core::Result;
 
 /// A live preview of one window, removed when dropped
-pub struct Thumbnail(isize);
+pub struct Thumbnail {
+    handle: isize,
+    area: RECT,
+}
 
 impl Thumbnail {
     /// Shows a live preview of `source` inside `cell` of `destination`, keeping its shape
     pub fn show(destination: HWND, source: HWND, cell: RECT) -> Result<Self> {
         // SAFETY: both handles are windows, and stale handles simply fail
-        let thumbnail = Self(unsafe { DwmRegisterThumbnail(destination, source)? });
+        let handle = unsafe { DwmRegisterThumbnail(destination, source)? };
+        let mut thumbnail = Self { handle, area: cell };
         // SAFETY: the thumbnail stays registered until it is dropped
-        let size = unsafe { DwmQueryThumbnailSourceSize(thumbnail.0)? };
+        let size = unsafe { DwmQueryThumbnailSourceSize(handle)? };
+        thumbnail.area = fit(size, cell);
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: fit(size, cell),
+            rcDestination: thumbnail.area,
             opacity: u8::MAX,
             fVisible: true.into(),
             ..Default::default()
         };
         // SAFETY: `properties` outlives the call, and the thumbnail is registered
-        unsafe { DwmUpdateThumbnailProperties(thumbnail.0, &properties)? };
+        unsafe { DwmUpdateThumbnailProperties(handle, &properties)? };
         Ok(thumbnail)
+    }
+
+    /// Shows the preview at a fraction of its size, around the same center
+    pub fn scale(&self, factor: f32) {
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION,
+            rcDestination: scaled(self.area, factor),
+            ..Default::default()
+        };
+        // SAFETY: `properties` outlives the call, and the thumbnail is registered
+        let _ = unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) };
     }
 }
 
@@ -35,7 +51,7 @@ impl Drop for Thumbnail {
     /// Removes the preview from the switcher
     fn drop(&mut self) {
         // SAFETY: the thumbnail is registered until this point
-        let _ = unsafe { DwmUnregisterThumbnail(self.0) };
+        let _ = unsafe { DwmUnregisterThumbnail(self.handle) };
     }
 }
 
@@ -62,6 +78,18 @@ fn fit(size: SIZE, cell: RECT) -> RECT {
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+/// Resizes a rectangle to a fraction of its size around the same center
+fn scaled(area: RECT, factor: f32) -> RECT {
+    let inset = |length: i32| (length as f32 * (1.0 - factor) / 2.0).round() as i32;
+    let (inset_x, inset_y) = (inset(area.right - area.left), inset(area.bottom - area.top));
+    RECT {
+        left: area.left + inset_x,
+        top: area.top + inset_y,
+        right: area.right - inset_x,
+        bottom: area.bottom - inset_y,
     }
 }
 
@@ -92,6 +120,18 @@ mod tests {
     fn a_tall_window_fits_the_cell_height() {
         let fitted = fit(size(1000, 2000), rect(0, 0, 400, 400));
         assert_eq!(fitted, rect(100, 0, 300, 400));
+    }
+
+    #[test]
+    fn scaling_keeps_the_center() {
+        assert_eq!(
+            scaled(rect(100, 50, 500, 250), 0.9),
+            rect(120, 60, 480, 240)
+        );
+        assert_eq!(
+            scaled(rect(100, 50, 500, 250), 1.0),
+            rect(100, 50, 500, 250)
+        );
     }
 
     #[test]

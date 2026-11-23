@@ -2,7 +2,7 @@
 
 use windows::core::Result;
 
-use crate::arrange::{Arrangement, Label, TextStyle, Tile};
+use crate::arrange::{Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
 use crate::palette::Palette;
 use crate::shelves::{self, Rect};
@@ -10,9 +10,8 @@ use crate::shelves::{self, Rect};
 const GROUP_RADIUS: f32 = 8.0;
 const THUMBNAIL_RADIUS: f32 = 4.0;
 const RING_WIDTH: f32 = 1.0;
-const SELECTION_GAP: f32 = 3.0;
+const TILE_RADIUS: f32 = 6.0;
 const SELECTION_WIDTH: f32 = 2.0;
-const SELECTION_RADIUS: f32 = 8.0;
 const CAPTION_TIME_GAP: f32 = 6.0;
 const TIME_PILL_HEIGHT: f32 = 16.0;
 const TIME_PILL_PADDING: f32 = 6.0;
@@ -34,16 +33,35 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     for icon in &arrangement.icons {
         canvas.icon(&icon.image, icon.area)?;
     }
-    for tile in &arrangement.tiles {
-        let thumbnail = shelves::thumbnail_area(tile.area);
+    let hovered = arrangement
+        .hovered
+        .and_then(|tile| arrangement.tiles.get(tile));
+    if let Some(tile) = hovered {
+        let color = if arrangement.pressed {
+            palette.pressed
+        } else {
+            palette.hover
+        };
+        let area = arrangement.pointer_area(tile);
+        let radius = if area == tile.area {
+            TILE_RADIUS
+        } else {
+            GROUP_RADIUS
+        };
+        canvas.fill(area, radius, color);
+    }
+    for (index, tile) in arrangement.tiles.iter().enumerate() {
+        let mut thumbnail = shelves::thumbnail_area(tile.area);
+        if arrangement.pressed_tile() == Some(index) {
+            thumbnail = thumbnail.scaled(PRESSED_SCALE);
+        }
         canvas.fill(thumbnail, THUMBNAIL_RADIUS, palette.thumbnail_backing);
         if let Some(area) = shelves::caption_area(tile.area) {
             write_caption(canvas, tile, area, palette)?;
         }
     }
     if let Some(tile) = arrangement.selected_tile() {
-        let ring = tile.area.grown(SELECTION_GAP + SELECTION_WIDTH);
-        canvas.outline(ring, SELECTION_RADIUS, SELECTION_WIDTH, palette.selection);
+        canvas.outline(tile.area, TILE_RADIUS, SELECTION_WIDTH, palette.selection);
     }
     if let Some(bar) = arrangement.bar() {
         canvas.fill(bar.divider, 0.0, palette.divider);

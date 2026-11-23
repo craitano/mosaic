@@ -7,8 +7,10 @@
 
 use std::ops::ControlFlow;
 
-const TILE_GAP: f32 = 6.0;
-const GROUP_PADDING: f32 = 6.0;
+const TILE_GAP: f32 = 2.0;
+// The space between a tile's edge and its thumbnail, where the hover color shows
+const TILE_PADDING: f32 = 6.0;
+const GROUP_PADDING: f32 = 4.0;
 const HEADER_HEIGHT: f32 = 22.0;
 const GROUP_GAP: f32 = 8.0;
 const MIN_TILE_WIDTH: u16 = 84;
@@ -26,7 +28,7 @@ const MAX_STACKED_GROUPS: usize = 4;
 // Larger gaps are left alone so a short group is not stretched into a tall empty box
 const MAX_STRETCH: f32 = 80.0;
 const WIDE_CAPTION_MIN_WIDTH: f32 = 130.0;
-const WIDE_CAPTION_HEIGHT: f32 = 20.0;
+const WIDE_CAPTION_HEIGHT: f32 = 24.0;
 const NARROW_CAPTION_HEIGHT: f32 = 16.0;
 
 /// A rectangle positioned relative to the top-left corner of the layout
@@ -56,6 +58,22 @@ impl Rect {
     /// Returns the y coordinate of the bottom edge
     pub fn bottom(&self) -> f32 {
         self.y + self.height
+    }
+
+    /// Returns whether a point is inside the rectangle
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
+
+    /// Returns the rectangle resized to a fraction of its size around the same center
+    pub fn scaled(self, factor: f32) -> Self {
+        let (width, height) = (self.width * factor, self.height * factor);
+        Self::new(
+            self.x + (self.width - width) / 2.0,
+            self.y + (self.height - height) / 2.0,
+            width,
+            height,
+        )
     }
 
     /// Returns the rectangle with every edge moved outward by `amount`, or inward if negative
@@ -396,35 +414,43 @@ fn place_group(count: usize, columns: usize, area: Rect, tile_width: f32) -> Gro
             Rect::new(x, y, tile_width, tile_height)
         })
         .collect();
-    let header_width = area.width - GROUP_PADDING * 2.0;
+    // The header lines up with the captions and thumbnails inside the tiles
+    let header_width = area.width - (GROUP_PADDING + TILE_PADDING) * 2.0;
     Group {
         area,
-        header: Rect::new(left, top, header_width, HEADER_HEIGHT),
+        header: Rect::new(left + TILE_PADDING, top, header_width, HEADER_HEIGHT),
         tiles,
     }
 }
 
-/// Returns the part of a tile below its caption, where the thumbnail goes
+/// Returns the part of a tile below its caption and inside its padding, where the thumbnail goes
 pub fn thumbnail_area(tile: Rect) -> Rect {
     let caption = caption_height(tile.width);
-    Rect {
-        y: tile.y + caption,
-        height: tile.height - caption,
-        ..tile
-    }
+    Rect::new(
+        tile.x + TILE_PADDING,
+        tile.y + caption,
+        tile.width - TILE_PADDING * 2.0,
+        tile.height - caption - TILE_PADDING,
+    )
 }
 
 /// Returns the strip above a tile's thumbnail, or nothing if the tile is too narrow for text
 pub fn caption_area(tile: Rect) -> Option<Rect> {
-    (tile.width >= WIDE_CAPTION_MIN_WIDTH).then(|| Rect {
-        height: caption_height(tile.width),
-        ..tile
-    })
+    (tile.width >= WIDE_CAPTION_MIN_WIDTH)
+        .then(|| Rect {
+            height: caption_height(tile.width),
+            ..thumbnail_area(tile)
+        })
+        .map(|caption| Rect {
+            y: tile.y,
+            ..caption
+        })
 }
 
-/// Returns the height of a tile: its caption plus a landscape thumbnail
+/// Returns the height of a tile: its caption, a landscape thumbnail and the padding below it
 fn tile_height(tile_width: f32) -> f32 {
-    (tile_width / THUMBNAIL_ASPECT).round() + caption_height(tile_width)
+    let thumbnail_height = ((tile_width - TILE_PADDING * 2.0) / THUMBNAIL_ASPECT).round();
+    caption_height(tile_width) + thumbnail_height + TILE_PADDING
 }
 
 /// Returns the height of the caption above a thumbnail, which is taller on roomy tiles
@@ -488,9 +514,11 @@ mod tests {
     #[test]
     fn a_caption_sits_above_the_thumbnail_on_roomy_tiles_only() {
         let roomy = Rect::new(10.0, 20.0, 200.0, 145.0);
-        let caption = caption_area(roomy).unwrap();
-        assert_eq!(caption.bottom(), thumbnail_area(roomy).y);
-        assert_eq!((caption.x, caption.width), (roomy.x, roomy.width));
+        let (caption, thumbnail) = (caption_area(roomy).unwrap(), thumbnail_area(roomy));
+        assert_eq!(caption.bottom(), thumbnail.y);
+        assert_eq!((caption.x, caption.width), (thumbnail.x, thumbnail.width));
+        assert!(contains(&roomy, &caption) && contains(&roomy, &thumbnail));
+        assert!(thumbnail.x > roomy.x && thumbnail.bottom() < roomy.bottom());
 
         let narrow = Rect {
             width: 100.0,

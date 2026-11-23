@@ -20,6 +20,8 @@ pub struct Palette {
     pub text: Color,
     pub secondary_text: Color,
     pub selection: Color,
+    pub hover: Color,
+    pub pressed: Color,
     pub divider: Color,
 }
 
@@ -30,6 +32,8 @@ impl Palette {
         text: Color(0xF3F4F6FF),
         secondary_text: Color(0xB9BDC7FF),
         selection: Color(0x60CDFFFF),
+        hover: Color(0xFFFFFF1C),
+        pressed: Color(0xFFFFFF0F),
         divider: Color(0xFFFFFF1F),
     };
 
@@ -39,6 +43,8 @@ impl Palette {
         text: Color(0x1B1D23FF),
         secondary_text: Color(0x565C69FF),
         selection: Color(0x005FB8FF),
+        hover: Color(0x00000014),
+        pressed: Color(0x0000000A),
         divider: Color(0x0000001F),
     };
 

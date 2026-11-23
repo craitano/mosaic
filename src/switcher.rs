@@ -180,9 +180,13 @@ fn show(window: HWND) {
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
 
     let scale = dpi / DEFAULT_DPI;
-    let apps = window_list::windows_by_app().unwrap_or_default();
+    let (apps, last_used) = window_list::windows_by_app().unwrap_or_default();
     let (max_width, max_height) = available_space(work_area, scale);
-    let arrangement = arrange::arrange(&apps, max_width, max_height, theme, dpi);
+    let mut arrangement = arrange::arrange(&apps, max_width, max_height, theme, dpi);
+    // A quick open and Enter goes back to the previous window, like the built-in switcher
+    if let Some(window) = last_used {
+        arrangement.select_window(window);
+    }
     let area = centered_rect(
         work_area,
         (arrangement.width * scale).ceil() as i32,

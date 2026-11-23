@@ -14,22 +14,23 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VIRTUAL_KEY, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MessageBoxW, RegisterClassW, SW_HIDE,
     SW_RESTORE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
-use crate::arrange::{self, Arrangement, Tile};
+use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
 use crate::canvas::Canvas;
 use crate::navigation;
 use crate::painter;
@@ -45,10 +46,13 @@ const HOTKEY_NAME: &str = "Ctrl+Alt+K";
 const DEFAULT_DPI: f32 = 96.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
+// Set in a mouse message's wParam while the left button is held
+const LEFT_BUTTON_HELD: usize = 0x0001;
 
 #[derive(Default)]
 struct State {
-    thumbnails: Vec<Thumbnail>,
+    // One for each tile, missing where Windows could not show the window
+    thumbnails: Vec<Option<Thumbnail>>,
     canvas: Option<Canvas>,
     arrangement: Option<Arrangement>,
 }
@@ -214,10 +218,10 @@ fn available_space(work_area: RECT, scale: f32) -> (f32, f32) {
 }
 
 /// Shows a live thumbnail of each window in its tile
-fn show_thumbnails(window: HWND, tiles: &[Tile], scale: f32) -> Vec<Thumbnail> {
+fn show_thumbnails(window: HWND, tiles: &[Tile], scale: f32) -> Vec<Option<Thumbnail>> {
     tiles
         .iter()
-        .filter_map(|tile| {
+        .map(|tile| {
             let area = to_pixels(shelves::thumbnail_area(tile.area), scale);
             Thumbnail::show(window, tile.window, area).ok()
         })
@@ -247,6 +251,76 @@ fn move_selection(window: HWND, key: VIRTUAL_KEY) {
         // SAFETY: this call takes only a window handle
         let _ = unsafe { InvalidateRect(Some(window), None, true) };
     }
+}
+
+/// Highlights the tile under the pointer, differently while the button is held
+fn point(window: HWND, position: (i32, i32), pressed: bool) {
+    let mut tracking = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    // Windows sends WM_MOUSELEAVE only once for each request
+    // SAFETY: `tracking` outlives the call
+    let _ = unsafe { TrackMouseEvent(&mut tracking) };
+    set_pointed(window, Some(position), pressed);
+}
+
+/// Records the tile under a position in the monitor's pixels, or none when the pointer has
+/// left, then shrinks the pressed tile's thumbnail and redraws if the highlight changed
+fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
+    let changed = STATE.with_borrow_mut(|state| {
+        let Some(arrangement) = state.arrangement.as_mut() else {
+            return false;
+        };
+        let tile = position.and_then(|position| tile_under(arrangement, position));
+        let released = arrangement.pressed_tile();
+        let changed = arrangement.point_at(tile, pressed);
+        let held = arrangement.pressed_tile();
+        if released != held {
+            for (tile, factor) in [(released, 1.0), (held, PRESSED_SCALE)] {
+                let thumbnail = tile.and_then(|tile| state.thumbnails.get(tile)?.as_ref());
+                if let Some(thumbnail) = thumbnail {
+                    thumbnail.scale(factor);
+                }
+            }
+        }
+        changed
+    });
+    if changed {
+        // SAFETY: this call takes only a window handle
+        let _ = unsafe { InvalidateRect(Some(window), None, true) };
+    }
+}
+
+/// Switches to the window whose tile the button was released on
+fn click(window: HWND, position: (i32, i32)) {
+    let hit = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        let tile = tile_under(arrangement, position)?;
+        arrangement.select(tile);
+        Some(())
+    });
+    if hit.is_some() {
+        switch_to_selected(window);
+    } else {
+        set_pointed(window, Some(position), false);
+    }
+}
+
+/// Returns the tile at a position given in the monitor's pixels
+fn tile_under(arrangement: &Arrangement, (x, y): (i32, i32)) -> Option<usize> {
+    let scale = arrangement.dpi / DEFAULT_DPI;
+    arrangement.tile_at(x as f32 / scale, y as f32 / scale)
+}
+
+/// Reads the pointer position packed into a mouse message's lParam
+fn pointer_position(lparam: LPARAM) -> (i32, i32) {
+    // Signed because a drag that ends outside the window gives negative coordinates
+    let x = (lparam.0 & 0xFFFF) as u16 as i16;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16;
+    (x.into(), y.into())
 }
 
 /// Brings the selected window to the front, restoring it if minimized, and closes the switcher
@@ -355,6 +429,12 @@ unsafe extern "system" fn window_proc(
         WM_PAINT => paint(window),
         WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => toggle(window),
         WM_KEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            let pressed = wparam.0 & LEFT_BUTTON_HELD != 0;
+            point(window, pointer_position(lparam), pressed);
+        }
+        WM_MOUSELEAVE => set_pointed(window, None, false),
+        WM_LBUTTONUP => click(window, pointer_position(lparam)),
         // Without focus Esc can't reach the window, so it must not stay on screen
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),
@@ -399,6 +479,12 @@ mod tests {
     fn the_switcher_may_take_most_of_the_monitor() {
         let (width, height) = available_space(rect(0, 0, 3000, 1500), 1.5);
         assert_eq!((width, height), (1840.0, 880.0));
+    }
+
+    #[test]
+    fn a_pointer_position_keeps_its_sign() {
+        assert_eq!(pointer_position(LPARAM(0x0064_00C8)), (200, 100));
+        assert_eq!(pointer_position(LPARAM(0xFFFE_FFFB)), (-5, -2));
     }
 
     #[test]

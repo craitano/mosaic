@@ -19,6 +19,8 @@ pub struct Palette {
     pub thumbnail_backing: Color,
     pub text: Color,
     pub secondary_text: Color,
+    pub selection: Color,
+    pub divider: Color,
 }
 
 impl Palette {
@@ -27,6 +29,8 @@ impl Palette {
         thumbnail_backing: Color(0x00000047),
         text: Color(0xF3F4F6FF),
         secondary_text: Color(0xB9BDC7FF),
+        selection: Color(0x60CDFFFF),
+        divider: Color(0xFFFFFF1F),
     };
 
     pub const LIGHT: Self = Self {
@@ -34,6 +38,8 @@ impl Palette {
         thumbnail_backing: Color(0x00000014),
         text: Color(0x1B1D23FF),
         secondary_text: Color(0x565C69FF),
+        selection: Color(0x005FB8FF),
+        divider: Color(0x0000001F),
     };
 
     /// Returns the default palette for a Windows color mode

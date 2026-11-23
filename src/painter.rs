@@ -1,5 +1,8 @@
 //! Draws the switcher's contents with Direct2D
 
+use std::rc::Rc;
+use std::slice;
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -15,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -40,6 +43,10 @@ const GROUP_NAME_SIZE: f32 = 12.0;
 const SMALL_TEXT_SIZE: f32 = 11.0;
 const GROUP_NUMBER_TEXT_SIZE: f32 = 10.0;
 const RING_WIDTH: f32 = 1.0;
+const BAR_TEXT_SIZE: f32 = 13.0;
+const SELECTION_GAP: f32 = 3.0;
+const SELECTION_WIDTH: f32 = 2.0;
+const SELECTION_RADIUS: f32 = 8.0;
 
 pub struct Scene {
     pub palette: Palette,
@@ -48,10 +55,18 @@ pub struct Scene {
     pub thumbnails: Vec<Rect>,
     pub labels: Vec<Label>,
     pub icons: Vec<Icon>,
+    pub selection: Option<Rect>,
+    pub bar: Option<Bar>,
+}
+
+pub struct Bar {
+    pub divider: Rect,
+    pub icon: Option<Icon>,
+    pub title: Label,
 }
 
 pub struct Icon {
-    pub image: AppIcon,
+    pub image: Rc<AppIcon>,
     pub area: Rect,
 }
 
@@ -65,6 +80,7 @@ pub struct Label {
 pub enum TextStyle {
     GroupName,
     GroupNumber,
+    BarTitle,
     Title,
 }
 
@@ -73,6 +89,7 @@ pub struct Painter {
     group_name_format: IDWriteTextFormat,
     small_format: IDWriteTextFormat,
     number_format: IDWriteTextFormat,
+    bar_format: IDWriteTextFormat,
     images: IWICImagingFactory,
 }
 
@@ -111,6 +128,7 @@ impl Painter {
             )?,
             small_format: text_format(&text_factory, DWRITE_FONT_WEIGHT_NORMAL, SMALL_TEXT_SIZE)?,
             number_format: centered_text_format(&text_factory)?,
+            bar_format: wrapping_text_format(&text_factory)?,
             images,
         })
     }
@@ -140,7 +158,42 @@ impl Painter {
             palette.thumbnail_backing,
         )?;
         self.write(&scene.labels, palette)?;
-        self.draw_icons(&scene.icons)
+        self.draw_icons(&scene.icons)?;
+        if let Some(tile) = scene.selection {
+            self.draw_selection(tile, palette.selection)?;
+        }
+        if let Some(bar) = &scene.bar {
+            self.draw_bar(bar, palette)?;
+        }
+        Ok(())
+    }
+
+    /// Draws a ring just outside the selected tile
+    fn draw_selection(&self, tile: Rect, color: Color) -> Result<()> {
+        let reach = SELECTION_GAP + SELECTION_WIDTH;
+        let ring = Rect {
+            x: tile.x - reach,
+            y: tile.y - reach,
+            width: tile.width + reach * 2.0,
+            height: tile.height + reach * 2.0,
+        };
+        // SAFETY: the target is live, and the color outlives the call
+        let brush = unsafe {
+            self.target
+                .CreateSolidColorBrush(&direct2d_color(color), None)?
+        };
+        self.outline(ring, SELECTION_RADIUS, SELECTION_WIDTH, &brush);
+        Ok(())
+    }
+
+    /// Draws the bar that describes the selected window
+    fn draw_bar(&self, bar: &Bar, palette: Palette) -> Result<()> {
+        self.fill(slice::from_ref(&bar.divider), 0.0, palette.divider)?;
+        self.write(slice::from_ref(&bar.title), palette)?;
+        match &bar.icon {
+            Some(icon) => self.draw_icons(slice::from_ref(icon)),
+            None => Ok(()),
+        }
     }
 
     /// Draws each app icon scaled to its area, skipping any that Windows cannot convert
@@ -188,8 +241,10 @@ impl Painter {
                 let (format, brush) = match label.style {
                     TextStyle::GroupName => (&self.group_name_format, &primary),
                     TextStyle::Title => (&self.small_format, &secondary),
+                    TextStyle::BarTitle => (&self.bar_format, &primary),
                     TextStyle::GroupNumber => {
-                        self.draw_ring(label.area, &secondary);
+                        let radius = label.area.width / 2.0;
+                        self.outline(label.area, radius, RING_WIDTH, &secondary);
                         (&self.number_format, &secondary)
                     }
                 };
@@ -207,11 +262,10 @@ impl Painter {
         Ok(())
     }
 
-    /// Outlines the circle that fits inside a square area
-    fn draw_ring(&self, area: Rect, brush: &ID2D1SolidColorBrush) {
-        // The line is centered on the shape's edge, so the shape is inset by half its width
-        let inset = RING_WIDTH / 2.0;
-        let radius = area.width / 2.0 - inset;
+    /// Draws a rounded outline whose line lies just inside the area's edges
+    fn outline(&self, area: Rect, radius: f32, line_width: f32, brush: &ID2D1SolidColorBrush) {
+        // Direct2D centers the line on the shape's edge
+        let inset = line_width / 2.0;
         let shape = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: area.x + inset,
@@ -219,13 +273,13 @@ impl Painter {
                 right: area.right() - inset,
                 bottom: area.bottom() - inset,
             },
-            radiusX: radius,
-            radiusY: radius,
+            radiusX: radius - inset,
+            radiusY: radius - inset,
         };
         // SAFETY: the target is live, and the shape outlives the call
         unsafe {
             self.target
-                .DrawRoundedRectangle(&shape, brush, RING_WIDTH, None);
+                .DrawRoundedRectangle(&shape, brush, line_width, None);
         }
     }
 
@@ -300,6 +354,14 @@ fn centered_text_format(factory: &IDWriteFactory) -> Result<IDWriteTextFormat> {
     let format = text_format(factory, DWRITE_FONT_WEIGHT_NORMAL, GROUP_NUMBER_TEXT_SIZE)?;
     // SAFETY: the format is live, and the call takes no pointers
     unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+    Ok(format)
+}
+
+/// Creates the format for the bar's title, which may wrap onto a second line
+fn wrapping_text_format(factory: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+    let format = text_format(factory, DWRITE_FONT_WEIGHT_NORMAL, BAR_TEXT_SIZE)?;
+    // SAFETY: the format is live, and the call takes no pointers
+    unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
     Ok(format)
 }
 

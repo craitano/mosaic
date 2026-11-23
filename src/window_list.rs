@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -48,7 +49,7 @@ pub fn switchable_windows() -> Result<Vec<HWND>> {
 
 pub struct App {
     pub name: String,
-    pub icon: Option<AppIcon>,
+    pub icon: Option<Rc<AppIcon>>,
     pub windows: Vec<HWND>,
 }
 
@@ -65,7 +66,7 @@ pub fn windows_by_app() -> Result<Vec<App>> {
             let path = path.as_deref();
             App {
                 name: path.and_then(app_info::display_name).unwrap_or(program),
-                icon: path.and_then(app_info::icon),
+                icon: path.and_then(app_info::icon).map(Rc::new),
                 windows,
             }
         })

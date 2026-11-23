@@ -1,4 +1,4 @@
-//! Finds the windows Alt+Tab would offer and prints them for comparison
+//! Finds the windows Alt+Tab would offer and groups them by app
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
@@ -7,21 +7,16 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
-};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetLastActivePopup,
-    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, Result};
@@ -32,15 +27,14 @@ use crate::recency;
 const FRAME_HOST: &str = "ApplicationFrameHost";
 const UNKNOWN_APP: &str = "unknown";
 
-/// The details Mosaic shows about a window's process
+/// A process's program name, and the program's path if it could be read
 struct ProcessInfo {
     app: String,
     path: Option<String>,
-    administrator: bool,
 }
 
 /// Returns the windows Mosaic would show, frontmost first
-pub fn switchable_windows() -> Result<Vec<HWND>> {
+fn switchable_windows() -> Result<Vec<HWND>> {
     let desktops = desktop_manager()?;
     let windows = top_level_windows()?;
     Ok(windows
@@ -89,19 +83,6 @@ fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> V
     groups
 }
 
-/// Prints one line for each window Mosaic would show
-pub fn print_windows() -> Result<()> {
-    let desktops = desktop_manager()?;
-    println!(
-        "{:<24} {:<9} {:<9} {:<9} {:<5} TITLE",
-        "APP", "MONITOR", "MINIMIZED", "DESKTOP", "ADMIN"
-    );
-    for window in switchable_windows()? {
-        print_window_details(window, &desktops);
-    }
-    Ok(())
-}
-
 /// Creates the object that reports which virtual desktop a window is on
 fn desktop_manager() -> Result<IVirtualDesktopManager> {
     // SAFETY: COM is initialized on this thread before the manager is created, and repeat
@@ -110,25 +91,6 @@ fn desktop_manager() -> Result<IVirtualDesktopManager> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)
     }
-}
-
-/// Prints one window's details as a row of the table
-fn print_window_details(window: HWND, desktops: &IVirtualDesktopManager) {
-    let process = process_info(app_process_id(window));
-    println!(
-        "{:<24} {:<9} {:<9} {:<9} {:<5} {}",
-        process.app,
-        monitor_name(window),
-        yes_no(is_minimized(window)),
-        desktop_label(window, desktops),
-        yes_no(process.administrator),
-        window_title(window),
-    );
-}
-
-/// Formats a flag for the table
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
 }
 
 /// Returns every top-level window, frontmost first
@@ -215,24 +177,6 @@ fn is_on_other_desktop(window: HWND, desktops: &IVirtualDesktopManager) -> bool 
     on_current.is_ok_and(|on_current| !on_current.as_bool())
 }
 
-/// Returns whether the window is minimized
-fn is_minimized(window: HWND) -> bool {
-    // SAFETY: this call takes only a window handle, and stale handles simply fail
-    unsafe { IsIconic(window).as_bool() }
-}
-
-/// Returns "current", or a short ID for another desktop
-fn desktop_label(window: HWND, desktops: &IVirtualDesktopManager) -> String {
-    if !is_on_other_desktop(window, desktops) {
-        return "current".to_string();
-    }
-    // SAFETY: the manager is a live COM object, and stale handles simply fail
-    match unsafe { desktops.GetWindowDesktopId(window) } {
-        Ok(id) => format!("{:08x}", id.data1),
-        Err(_) => "unknown".to_string(),
-    }
-}
-
 /// Returns the window's title, which is empty if it has none
 pub fn window_title(window: HWND) -> String {
     // SAFETY: the buffer outlives the call, and its slice gives Windows the length
@@ -242,23 +186,6 @@ pub fn window_title(window: HWND) -> String {
         let copied = GetWindowTextW(window, &mut buffer);
         String::from_utf16_lossy(&buffer[..copied as usize])
     }
-}
-
-/// Returns the monitor's Windows name, such as DISPLAY1
-fn monitor_name(window: HWND) -> String {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: `info` outlives the call, and `cbSize` tells Windows it is the extended form
-    let found = unsafe {
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool()
-    };
-    if !found {
-        return "unknown".to_string();
-    }
-    let length = info.szDevice.iter().position(|&unit| unit == 0);
-    let name = String::from_utf16_lossy(&info.szDevice[..length.unwrap_or(info.szDevice.len())]);
-    name.trim_start_matches(r"\\.\").to_string()
 }
 
 /// Returns the ID of the process that created the window
@@ -292,27 +219,23 @@ fn app_process_id(window: HWND) -> u32 {
         .unwrap_or(frame_process)
 }
 
-/// Reads a process's name and whether it runs as administrator
+/// Reads a process's program name and path
 fn process_info(process_id: u32) -> ProcessInfo {
     // SAFETY: the process handle is used only after it opens, and is closed once
-    unsafe {
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) else {
-            return ProcessInfo {
-                app: UNKNOWN_APP.to_string(),
-                path: None,
-                administrator: true,
-            };
-        };
-        let path = process_path(process);
-        let info = ProcessInfo {
-            app: path
-                .as_deref()
-                .map_or(UNKNOWN_APP.to_string(), program_name),
-            path,
-            administrator: is_elevated(process),
-        };
-        let _ = CloseHandle(process);
-        info
+    let path = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
+            .ok()
+            .and_then(|process| {
+                let path = process_path(process);
+                let _ = CloseHandle(process);
+                path
+            })
+    };
+    ProcessInfo {
+        app: path
+            .as_deref()
+            .map_or(UNKNOWN_APP.to_string(), program_name),
+        path,
     }
 }
 
@@ -341,31 +264,6 @@ fn program_name(path: &str) -> String {
         .map_or(UNKNOWN_APP.to_string(), |stem| {
             stem.to_string_lossy().into_owned()
         })
-}
-
-/// Checks elevation, treating a refused token as elevated
-fn is_elevated(process: HANDLE) -> bool {
-    let mut token = HANDLE::default();
-    // SAFETY: `token` outlives the call and is closed below when it opens
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_err() {
-        // A normal app is refused access to an elevated process's token
-        return true;
-    }
-
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut returned = 0;
-    // SAFETY: `elevation` outlives the call, the size matches it, and `token` is open
-    unsafe {
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut c_void),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        );
-        let _ = CloseHandle(token);
-        result.is_ok() && elevation.TokenIsElevated != 0
-    }
 }
 
 #[cfg(test)]

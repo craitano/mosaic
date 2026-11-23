@@ -39,6 +39,15 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     /// Returns the x coordinate of the right edge
     pub fn right(&self) -> f32 {
         self.x + self.width
@@ -47,6 +56,17 @@ impl Rect {
     /// Returns the y coordinate of the bottom edge
     pub fn bottom(&self) -> f32 {
         self.y + self.height
+    }
+
+    /// Returns the rectangle with every edge moved outward by `amount`, or inward if negative
+    pub fn grown(self, amount: f32) -> Self {
+        let grown = amount * 2.0;
+        Self::new(
+            self.x - amount,
+            self.y - amount,
+            self.width + grown,
+            self.height + grown,
+        )
     }
 
     /// Returns the rectangle moved right by `x` and down by `y`
@@ -337,12 +357,7 @@ fn walk_shelves(
         } else {
             0.0
         };
-        let area = Rect {
-            x: stack.left,
-            y: shelf_top + top_in_shelf,
-            width,
-            height,
-        };
+        let area = Rect::new(stack.left, shelf_top + top_in_shelf, width, height);
         visit(area, shelf_top);
         stack.width = stack.width.max(width);
         stack.height = top_in_shelf + height;
@@ -373,25 +388,18 @@ fn place_group(count: usize, columns: usize, area: Rect, tile_width: f32) -> Gro
     let rows = count.div_ceil(columns).max(1);
     let spare_height = area.height - group_size(count, columns, tile_width).1;
     let row_gap = TILE_GAP + spare_height / (rows as f32 - 1.0).max(1.0);
+    let (left, top) = (area.x + GROUP_PADDING, area.y + GROUP_PADDING);
     let tiles = (0..count)
-        .map(|index| Rect {
-            x: area.x + GROUP_PADDING + (index % columns) as f32 * (tile_width + TILE_GAP),
-            y: area.y
-                + GROUP_PADDING
-                + HEADER_HEIGHT
-                + (index / columns) as f32 * (tile_height + row_gap),
-            width: tile_width,
-            height: tile_height,
+        .map(|index| {
+            let x = left + (index % columns) as f32 * (tile_width + TILE_GAP);
+            let y = top + HEADER_HEIGHT + (index / columns) as f32 * (tile_height + row_gap);
+            Rect::new(x, y, tile_width, tile_height)
         })
         .collect();
+    let header_width = area.width - GROUP_PADDING * 2.0;
     Group {
         area,
-        header: Rect {
-            x: area.x + GROUP_PADDING,
-            y: area.y + GROUP_PADDING,
-            width: area.width - GROUP_PADDING * 2.0,
-            height: HEADER_HEIGHT,
-        },
+        header: Rect::new(left, top, header_width, HEADER_HEIGHT),
         tiles,
     }
 }
@@ -479,12 +487,7 @@ mod tests {
 
     #[test]
     fn a_caption_sits_above_the_thumbnail_on_roomy_tiles_only() {
-        let roomy = Rect {
-            x: 10.0,
-            y: 20.0,
-            width: 200.0,
-            height: 145.0,
-        };
+        let roomy = Rect::new(10.0, 20.0, 200.0, 145.0);
         let caption = caption_area(roomy).unwrap();
         assert_eq!(caption.bottom(), thumbnail_area(roomy).y);
         assert_eq!((caption.x, caption.width), (roomy.x, roomy.width));

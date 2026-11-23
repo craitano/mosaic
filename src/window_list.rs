@@ -15,9 +15,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetLastActivePopup,
-    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    GetLastActivePopup, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, Result};
 
@@ -49,17 +49,19 @@ pub struct App {
     pub windows: Vec<HWND>,
 }
 
-/// Returns the windows Mosaic would show, grouped by app, most recently used first
-pub fn windows_by_app() -> Result<Vec<App>> {
+/// Returns the windows Mosaic would show, grouped by app, most recently used first, along with
+/// the window used before the one in front
+pub fn windows_by_app() -> Result<(Vec<App>, Option<HWND>)> {
     let mut windows = switchable_windows()?;
     // Windows not used since Mosaic started come last and keep their front-to-back order
     windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
+    let last_used = last_used(&windows);
     let by_program = windows.into_iter().map(|window| {
         let process = process_info(app_process_id(window));
         ((process.app, process.path), window)
     });
     let apps = group_in_order(by_program).into_iter();
-    Ok(apps
+    let apps = apps
         .map(|((program, path), windows)| {
             let path = path.as_deref();
             App {
@@ -68,7 +70,22 @@ pub fn windows_by_app() -> Result<Vec<App>> {
                 windows,
             }
         })
-        .collect())
+        .collect();
+    Ok((apps, last_used))
+}
+
+/// Returns the most recently used window that is not the one in front, given the windows most
+/// recently used first
+fn last_used(windows: &[HWND]) -> Option<HWND> {
+    // A dialog in front counts as the window that owns it
+    // SAFETY: these calls take only window handles, and stale handles simply fail
+    let root_owner = |window| unsafe { GetAncestor(window, GA_ROOTOWNER) };
+    // SAFETY: this call takes no arguments
+    let in_front = root_owner(unsafe { GetForegroundWindow() });
+    windows
+        .iter()
+        .copied()
+        .find(|&window| root_owner(window) != in_front)
 }
 
 /// Groups values that share a key, ordering groups and values by first appearance

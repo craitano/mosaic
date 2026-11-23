@@ -113,6 +113,13 @@ impl Arrangement {
         }
     }
 
+    /// Moves the selection to a window's tile, if it has one
+    pub fn select_window(&mut self, window: HWND) {
+        if let Some(index) = self.tiles.iter().position(|tile| tile.window == window) {
+            self.selected = index;
+        }
+    }
+
     /// Returns the selected tile, or nothing if there are no windows
     pub fn selected_tile(&self) -> Option<&Tile> {
         self.tiles.get(self.selected)
@@ -315,6 +322,19 @@ mod tests {
         assert!(arrangement.point_at(Some(1), true));
         assert_eq!(arrangement.pressed_tile(), Some(1));
         assert!(arrangement.point_at(None, false));
+    }
+
+    #[test]
+    fn a_window_is_selected_wherever_its_tile_is() {
+        let handle = |number: usize| HWND(number as *mut _);
+        let mut apps = [app(2), app(1)];
+        apps[0].windows = vec![handle(1), handle(2)];
+        apps[1].windows = vec![handle(3)];
+        let mut arrangement = arrange(&apps, 1200.0, 700.0, Theme::Dark, 96.0);
+        arrangement.select_window(handle(3));
+        assert_eq!(arrangement.selected, 2);
+        arrangement.select_window(handle(9));
+        assert_eq!(arrangement.selected, 2);
     }
 
     #[test]

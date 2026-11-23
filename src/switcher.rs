@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, ValidateRect,
+    MONITORINFO, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -21,11 +21,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetForegroundWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    IsIconic, IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MessageBoxW, RegisterClassW,
-    SW_HIDE, SW_RESTORE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MessageBoxW, RegisterClassW, SW_HIDE,
+    SW_RESTORE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -165,9 +165,9 @@ fn toggle(window: HWND) {
     }
 }
 
-/// Shows the window centered on the monitor of the focused window
+/// Shows the window centered on the monitor the mouse pointer is on
 fn show(window: HWND) {
-    let Some((work_area, dpi)) = focused_monitor() else {
+    let Some((work_area, dpi)) = pointer_monitor() else {
         return;
     };
     recency::note_foreground();
@@ -304,17 +304,20 @@ fn hide(window: HWND) {
     });
 }
 
-/// Returns the usable area and DPI of the monitor holding the focused window
-fn focused_monitor() -> Option<(RECT, f32)> {
+/// Returns the usable area and DPI of the monitor the mouse pointer is on
+fn pointer_monitor() -> Option<(RECT, f32)> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     let mut dpi = DEFAULT_DPI as u32;
     let mut vertical_dpi = 0;
-    // SAFETY: `info` and the DPI values outlive the calls, and `cbSize` is set
+    let mut pointer = POINT::default();
+    // SAFETY: `pointer`, `info` and the DPI values outlive the calls, and `cbSize` is set
     unsafe {
-        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
+        // If the pointer can't be read it stays at the origin, which is on the primary monitor
+        let _ = GetCursorPos(&mut pointer);
+        let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return None;
         }

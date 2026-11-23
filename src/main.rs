@@ -5,6 +5,7 @@
 mod app_info;
 mod painter;
 mod palette;
+mod recency;
 mod shelves;
 mod single_instance;
 mod switcher;
@@ -34,6 +35,7 @@ fn main() -> Result<()> {
     };
     tray::create()?;
     switcher::create()?;
+    recency::start();
     run_message_loop();
     Ok(())
 }

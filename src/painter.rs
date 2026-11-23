@@ -16,9 +16,10 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -41,12 +42,15 @@ const MAX_COLOR_PART: f32 = 255.0;
 const TRANSPARENT: Color = Color(0x00000000);
 const GROUP_NAME_SIZE: f32 = 12.0;
 const SMALL_TEXT_SIZE: f32 = 11.0;
-const GROUP_NUMBER_TEXT_SIZE: f32 = 10.0;
+const BADGE_TEXT_SIZE: f32 = 10.0;
 const RING_WIDTH: f32 = 1.0;
 const BAR_TEXT_SIZE: f32 = 13.0;
 const SELECTION_GAP: f32 = 3.0;
 const SELECTION_WIDTH: f32 = 2.0;
 const SELECTION_RADIUS: f32 = 8.0;
+const CAPTION_TIME_GAP: f32 = 6.0;
+const TIME_PILL_HEIGHT: f32 = 16.0;
+const TIME_PILL_PADDING: f32 = 6.0;
 
 pub struct Scene {
     pub palette: Palette,
@@ -54,6 +58,7 @@ pub struct Scene {
     pub groups: Vec<Rect>,
     pub thumbnails: Vec<Rect>,
     pub labels: Vec<Label>,
+    pub captions: Vec<Caption>,
     pub icons: Vec<Icon>,
     pub selection: Option<Rect>,
     pub bar: Option<Bar>,
@@ -63,6 +68,12 @@ pub struct Bar {
     pub divider: Rect,
     pub icon: Option<Icon>,
     pub title: Label,
+}
+
+pub struct Caption {
+    pub title: String,
+    pub time: Option<String>,
+    pub area: Rect,
 }
 
 pub struct Icon {
@@ -81,15 +92,15 @@ pub enum TextStyle {
     GroupName,
     GroupNumber,
     BarTitle,
-    Title,
 }
 
 pub struct Painter {
     target: ID2D1HwndRenderTarget,
     group_name_format: IDWriteTextFormat,
     small_format: IDWriteTextFormat,
-    number_format: IDWriteTextFormat,
+    badge_format: IDWriteTextFormat,
     bar_format: IDWriteTextFormat,
+    text_factory: IDWriteFactory,
     images: IWICImagingFactory,
 }
 
@@ -127,8 +138,13 @@ impl Painter {
                 GROUP_NAME_SIZE,
             )?,
             small_format: text_format(&text_factory, DWRITE_FONT_WEIGHT_NORMAL, SMALL_TEXT_SIZE)?,
-            number_format: centered_text_format(&text_factory)?,
+            badge_format: aligned_text_format(
+                &text_factory,
+                BADGE_TEXT_SIZE,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?,
             bar_format: wrapping_text_format(&text_factory)?,
+            text_factory,
             images,
         })
     }
@@ -158,6 +174,7 @@ impl Painter {
             palette.thumbnail_backing,
         )?;
         self.write(&scene.labels, palette)?;
+        self.write_captions(&scene.captions, palette)?;
         self.draw_icons(&scene.icons)?;
         if let Some(tile) = scene.selection {
             self.draw_selection(tile, palette.selection)?;
@@ -177,12 +194,7 @@ impl Painter {
             width: tile.width + reach * 2.0,
             height: tile.height + reach * 2.0,
         };
-        // SAFETY: the target is live, and the color outlives the call
-        let brush = unsafe {
-            self.target
-                .CreateSolidColorBrush(&direct2d_color(color), None)?
-        };
-        self.outline(ring, SELECTION_RADIUS, SELECTION_WIDTH, &brush);
+        self.outline(ring, SELECTION_RADIUS, SELECTION_WIDTH, &self.brush(color)?);
         Ok(())
     }
 
@@ -229,37 +241,94 @@ impl Painter {
 
     /// Draws each label on one line inside its area
     fn write(&self, labels: &[Label], palette: Palette) -> Result<()> {
-        // SAFETY: the target is live, and the colors, text and areas outlive their calls
-        unsafe {
-            let primary = self
-                .target
-                .CreateSolidColorBrush(&direct2d_color(palette.text), None)?;
-            let secondary = self
-                .target
-                .CreateSolidColorBrush(&direct2d_color(palette.secondary_text), None)?;
-            for label in labels {
-                let (format, brush) = match label.style {
-                    TextStyle::GroupName => (&self.group_name_format, &primary),
-                    TextStyle::Title => (&self.small_format, &secondary),
-                    TextStyle::BarTitle => (&self.bar_format, &primary),
-                    TextStyle::GroupNumber => {
-                        let radius = label.area.width / 2.0;
-                        self.outline(label.area, radius, RING_WIDTH, &secondary);
-                        (&self.number_format, &secondary)
-                    }
-                };
-                let text: Vec<u16> = label.text.encode_utf16().collect();
-                self.target.DrawText(
-                    &text,
-                    format,
-                    &direct2d_rect(label.area),
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+        let primary = self.brush(palette.text)?;
+        let secondary = self.brush(palette.secondary_text)?;
+        for label in labels {
+            let (format, brush) = match label.style {
+                TextStyle::GroupName => (&self.group_name_format, &primary),
+                TextStyle::BarTitle => (&self.bar_format, &primary),
+                TextStyle::GroupNumber => {
+                    let radius = label.area.width / 2.0;
+                    self.outline(label.area, radius, RING_WIDTH, &secondary);
+                    (&self.badge_format, &secondary)
+                }
+            };
+            self.draw_text(&label.text, format, label.area, brush);
         }
         Ok(())
+    }
+
+    /// Draws each window's title, with its last-active time in a pill at the right where there
+    /// is room
+    fn write_captions(&self, captions: &[Caption], palette: Palette) -> Result<()> {
+        let title_brush = self.brush(palette.secondary_text)?;
+        let time_brush = self.brush(palette.text)?;
+        for caption in captions {
+            let mut title_area = caption.area;
+            if let Some(time) = &caption.time {
+                let width = self.text_width(time, &self.badge_format)? + TIME_PILL_PADDING * 2.0;
+                // A pill that would take more than half the caption is left off
+                if width + CAPTION_TIME_GAP <= caption.area.width / 2.0 {
+                    title_area.width -= width + CAPTION_TIME_GAP;
+                    let height = TIME_PILL_HEIGHT.min(caption.area.height);
+                    let pill = Rect {
+                        x: caption.area.right() - width,
+                        y: caption.area.y + (caption.area.height - height) / 2.0,
+                        width,
+                        height,
+                    };
+                    self.fill(&[pill], height / 2.0, palette.thumbnail_backing)?;
+                    self.draw_text(time, &self.badge_format, pill, &time_brush);
+                }
+            }
+            self.draw_text(&caption.title, &self.small_format, title_area, &title_brush);
+        }
+        Ok(())
+    }
+
+    /// Draws text inside an area, cutting off whatever does not fit
+    fn draw_text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        area: Rect,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the target is live, and the text and area outlive the call
+        unsafe {
+            self.target.DrawText(
+                &text,
+                format,
+                &direct2d_rect(area),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Returns the width one line of text takes in a format
+    fn text_width(&self, text: &str, format: &IDWriteTextFormat) -> Result<f32> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: the text and `metrics` outlive their calls
+        unsafe {
+            let layout = self
+                .text_factory
+                .CreateTextLayout(&text, format, f32::MAX, 0.0)?;
+            layout.GetMetrics(&mut metrics)?;
+        }
+        Ok(metrics.width)
+    }
+
+    /// Creates a brush that paints one color
+    fn brush(&self, color: Color) -> Result<ID2D1SolidColorBrush> {
+        // SAFETY: the target is live, and the color outlives the call
+        unsafe {
+            self.target
+                .CreateSolidColorBrush(&direct2d_color(color), None)
+        }
     }
 
     /// Draws a rounded outline whose line lies just inside the area's edges
@@ -302,19 +371,15 @@ impl Painter {
 
     /// Fills rounded rectangles with one color
     fn fill(&self, areas: &[Rect], radius: f32, color: Color) -> Result<()> {
-        // SAFETY: the target is live, and the color and shapes outlive their calls
-        unsafe {
-            let brush = self
-                .target
-                .CreateSolidColorBrush(&direct2d_color(color), None)?;
-            for area in areas {
-                let shape = D2D1_ROUNDED_RECT {
-                    rect: direct2d_rect(*area),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.target.FillRoundedRectangle(&shape, &brush);
-            }
+        let brush = self.brush(color)?;
+        for area in areas {
+            let shape = D2D1_ROUNDED_RECT {
+                rect: direct2d_rect(*area),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            // SAFETY: the target is live, and the shape outlives the call
+            unsafe { self.target.FillRoundedRectangle(&shape, &brush) };
         }
         Ok(())
     }
@@ -349,11 +414,15 @@ fn text_format(
     }
 }
 
-/// Creates the format for a group's number, centered in its ring
-fn centered_text_format(factory: &IDWriteFactory) -> Result<IDWriteTextFormat> {
-    let format = text_format(factory, DWRITE_FONT_WEIGHT_NORMAL, GROUP_NUMBER_TEXT_SIZE)?;
+/// Creates a format for one line of text that sits at the center or one side of its area
+fn aligned_text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat> {
+    let format = text_format(factory, DWRITE_FONT_WEIGHT_NORMAL, size)?;
     // SAFETY: the format is live, and the call takes no pointers
-    unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+    unsafe { format.SetTextAlignment(alignment)? };
     Ok(format)
 }
 

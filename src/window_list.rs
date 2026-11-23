@@ -1,5 +1,6 @@
 //! Finds the windows Alt+Tab would offer and prints them for comparison
 
+use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
@@ -26,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR, Result};
 
 use crate::app_info::{self, AppIcon};
+use crate::recency;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
 const UNKNOWN_APP: &str = "unknown";
@@ -53,9 +55,11 @@ pub struct App {
     pub windows: Vec<HWND>,
 }
 
-/// Returns the windows Mosaic would show, grouped by app in frontmost-first order
+/// Returns the windows Mosaic would show, grouped by app, most recently used first
 pub fn windows_by_app() -> Result<Vec<App>> {
-    let windows = switchable_windows()?;
+    let mut windows = switchable_windows()?;
+    // Windows not used since Mosaic started come last and keep their front-to-back order
+    windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
     let by_program = windows.into_iter().map(|window| {
         let process = process_info(app_process_id(window));
         ((process.app, process.path), window)

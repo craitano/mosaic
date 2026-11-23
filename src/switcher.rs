@@ -31,8 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use crate::app_info::AppIcon;
-use crate::painter::{Bar, Icon, Label, Painter, Scene, TextStyle};
+use crate::painter::{Bar, Caption, Icon, Label, Painter, Scene, TextStyle};
 use crate::palette::Palette;
+use crate::recency;
 use crate::shelves::{self, Layout, Rect};
 use crate::theme::{self, Theme};
 use crate::thumbnails::Thumbnail;
@@ -84,6 +85,7 @@ struct Tile {
     group: usize,
     area: Rect,
     title: String,
+    last_active: Option<String>,
     icon: Option<Rc<AppIcon>>,
 }
 
@@ -204,6 +206,7 @@ fn show(window: HWND) {
     let Some((work_area, dpi)) = focused_monitor() else {
         return;
     };
+    recency::note_foreground();
     let theme = Theme::apps();
     let dark_mode = BOOL::from(theme == Theme::Dark);
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
@@ -280,8 +283,6 @@ fn scene(layout: &Layout, apps: &[App], tiles: &[Tile], theme: Theme, dpi: f32) 
     if let Some(accent) = theme::accent_color() {
         palette.selection = accent;
     }
-    let mut labels = headers(layout, apps);
-    labels.extend(captions(tiles));
     let groups = layout.groups.iter();
     Scene {
         palette,
@@ -291,7 +292,8 @@ fn scene(layout: &Layout, apps: &[App], tiles: &[Tile], theme: Theme, dpi: f32) 
             .iter()
             .map(|tile| shelves::thumbnail_area(tile.area))
             .collect(),
-        labels,
+        labels: headers(layout, apps),
+        captions: captions(tiles),
         icons: icons(layout, apps),
         selection: None,
         bar: None,
@@ -308,6 +310,8 @@ fn tiles(layout: &Layout, apps: &[App]) -> Vec<Tile> {
                 group: index,
                 area: place(area),
                 title: window_list::window_title(window),
+                last_active: recency::last_active(window)
+                    .map(|time| recency::describe(time.elapsed())),
                 icon: app.icon.clone(),
             });
         }
@@ -517,15 +521,15 @@ fn headers(layout: &Layout, apps: &[App]) -> Vec<Label> {
     labels
 }
 
-/// Describes each window's title above its thumbnail, where the tile has room for one
-fn captions(tiles: &[Tile]) -> Vec<Label> {
+/// Describes each window's title and last-active time above its thumbnail
+fn captions(tiles: &[Tile]) -> Vec<Caption> {
     tiles
         .iter()
         .filter_map(|tile| {
-            Some(Label {
-                text: tile.title.clone(),
+            Some(Caption {
+                title: tile.title.clone(),
+                time: tile.last_active.clone(),
                 area: shelves::caption_area(tile.area)?,
-                style: TextStyle::Title,
             })
         })
         .collect()
@@ -656,6 +660,7 @@ mod tests {
                 height: 80.0,
             },
             title: String::new(),
+            last_active: None,
             icon: None,
         }
     }

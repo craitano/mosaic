@@ -1,13 +1,8 @@
-//! Arranges app groups as Shelves: rectangles side by side in rows, sized to fit on one screen
-//!
-//! Short groups stack beside tall ones, and the arrangement that wastes the least space in a
-//! landscape block wins
+//! Arranges app groups as Shelves: each group is a block of tiles on a shared grid, and groups
+//! fill the grid left to right, then top to bottom
 //!
 //! Sizes are in device-independent pixels, so the caller scales them for the monitor
 
-use std::ops::ControlFlow;
-
-const TILE_GAP: f32 = 2.0;
 // The space between a tile's edge and its thumbnail, where the hover color shows
 const TILE_PADDING: f32 = 6.0;
 const GROUP_PADDING: f32 = 4.0;
@@ -16,17 +11,11 @@ const GROUP_GAP: f32 = 8.0;
 const MIN_TILE_WIDTH: u16 = 84;
 const MAX_TILE_WIDTH: u16 = 400;
 const TILE_WIDTH_STEP: usize = 2;
-const MAX_ROWS_PER_GROUP: usize = 6;
 const THUMBNAIL_ASPECT: f32 = 1.6;
 // The whole arrangement aims for this width-to-height shape
 const PREFERRED_ASPECT: f32 = 16.0 / 9.0;
 // How much a poor shape counts against a layout compared with empty space
 const SHAPE_WEIGHT: f32 = 0.25;
-// How much strip-shaped groups count against a layout
-const GROUP_SHAPE_WEIGHT: f32 = 0.2;
-const MAX_STACKED_GROUPS: usize = 4;
-// Larger gaps are left alone so a short group is not stretched into a tall empty box
-const MAX_STRETCH: f32 = 80.0;
 const WIDE_CAPTION_MIN_WIDTH: f32 = 130.0;
 const WIDE_CAPTION_HEIGHT: f32 = 24.0;
 const NARROW_CAPTION_HEIGHT: f32 = 16.0;
@@ -116,20 +105,13 @@ pub struct Layout {
     pub overflows: bool,
 }
 
-/// One way of folding groups into rows and wrapping them into stacks and shelves
+/// A group's place on the grid, in cells that each hold one tile
 #[derive(Clone, Copy)]
-struct Wrapping {
+struct Block {
+    column: usize,
+    row: usize,
+    columns: usize,
     rows: usize,
-    shelf_width: f32,
-    stack_height: f32,
-}
-
-/// The room a layout may take, and how far groups may fold
-#[derive(Clone, Copy)]
-struct Space {
-    max_width: f32,
-    max_height: f32,
-    max_rows: usize,
 }
 
 /// Places groups with these window counts, using the largest tiles that fit in the space
@@ -138,288 +120,167 @@ pub fn layout(window_counts: &[usize], max_width: f32, max_height: f32) -> Layou
         .step_by(TILE_WIDTH_STEP)
         .map(f32::from)
         .collect();
-    let space = Space {
-        max_width,
-        max_height,
-        max_rows: MAX_ROWS_PER_GROUP,
-    };
     // Assumes smaller tiles fit wherever larger ones do, so a binary search finds the largest
-    let fitting = tile_widths.partition_point(|&tile_width| fits(window_counts, tile_width, space));
-    if let Some(layout) = fitting
-        .checked_sub(1)
-        .and_then(|largest| arrange(window_counts, tile_widths[largest], space))
-    {
-        return layout;
+    let fitting = tile_widths.partition_point(|&tile_width| {
+        let blocks = pack(window_counts, grid_columns(tile_width, max_width));
+        size(&blocks, tile_width).1 <= max_height
+    });
+    if let Some(largest) = fitting.checked_sub(1) {
+        let tile_width = tile_widths[largest];
+        let blocks = best_packing(window_counts, tile_width, max_width, max_height);
+        return place(window_counts, &blocks, tile_width);
     }
 
     // Too many windows for the space, so the smallest tiles run taller than it
-    let unlimited = Space {
-        max_width,
-        max_height: f32::INFINITY,
-        max_rows: window_counts.iter().copied().max().unwrap_or(1),
-    };
-    let fallback = arrange(window_counts, f32::from(MIN_TILE_WIDTH), unlimited);
+    let tile_width = f32::from(MIN_TILE_WIDTH);
+    let blocks = pack(window_counts, grid_columns(tile_width, max_width));
     Layout {
         overflows: true,
-        ..fallback.unwrap_or(Layout {
-            groups: Vec::new(),
-            width: 0.0,
-            height: 0.0,
-            tile_width: f32::from(MIN_TILE_WIDTH),
-            overflows: true,
-        })
+        ..place(window_counts, &blocks, tile_width)
     }
 }
 
-/// Returns whether any wrapping fits the space at one tile size
-fn fits(window_counts: &[usize], tile_width: f32, space: Space) -> bool {
-    for_each_fit(window_counts, tile_width, space, |_, _, _| {
-        ControlFlow::Break(())
-    })
-    .is_break()
+/// Returns how many columns of tiles fit across a width, which is always at least one
+fn grid_columns(tile_width: f32, max_width: f32) -> usize {
+    let (cell_width, _) = cell_size(tile_width);
+    (((max_width + GROUP_GAP) / (cell_width + GROUP_GAP)) as usize).max(1)
 }
 
-/// Places the groups using the best-rated wrapping that fits at one tile size
-fn arrange(window_counts: &[usize], tile_width: f32, space: Space) -> Option<Layout> {
-    // Sizes are compared first so tiles are only placed for the layout that wins
-    let mut best: Option<(f32, Wrapping, (f32, f32))> = None;
-    let _ = for_each_fit(window_counts, tile_width, space, |wrapping, size, sizes| {
-        let rating = rating(size, sizes);
-        if best.is_none_or(|(lowest, _, _)| rating < lowest) {
-            best = Some((rating, wrapping, size));
-        }
-        ControlFlow::Continue(())
-    });
-    let (_, wrapping, (width, height)) = best?;
+/// Packs the groups into the grid width that fits the height and rates best
+fn best_packing(
+    window_counts: &[usize],
+    tile_width: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Vec<Block> {
+    let widest = grid_columns(tile_width, max_width);
+    let packings = (1..=widest).map(|columns| pack(window_counts, columns));
+    let fitting = packings.filter(|blocks| size(blocks, tile_width).1 <= max_height);
+    fitting
+        .min_by(|a, b| rating(a, tile_width).total_cmp(&rating(b, tile_width)))
+        .unwrap_or_default()
+}
 
-    let sizes = group_sizes(window_counts, wrapping.rows, tile_width);
-    let mut areas = Vec::with_capacity(window_counts.len());
-    walk_shelves(&sizes, wrapping, &mut Vec::new(), |area, shelf_top| {
-        areas.push((area, shelf_top));
+/// Rates a packing, where lower is better: fewer empty cells and an overall shape closer to
+/// the preferred one
+fn rating(blocks: &[Block], tile_width: f32) -> f32 {
+    let (columns, rows) = extent(blocks);
+    let (width, height) = size(blocks, tile_width);
+    let used: usize = blocks.iter().map(|block| block.columns * block.rows).sum();
+    let empty_share = 1.0 - used as f32 / (columns * rows).max(1) as f32;
+    let shape_distance = (width / height / PREFERRED_ASPECT).ln().abs();
+    empty_share + SHAPE_WEIGHT * shape_distance
+}
+
+/// Gives each group, in order, the first free place on a grid this many columns wide, looking
+/// left to right along each row from the top
+fn pack(window_counts: &[usize], grid_columns: usize) -> Vec<Block> {
+    // One entry for each cell, row after row
+    let mut taken: Vec<bool> = Vec::new();
+    let is_taken = |taken: &[bool], block: Block| {
+        cells(block, grid_columns).any(|cell| taken.get(cell).copied().unwrap_or(false))
+    };
+    let mut blocks = Vec::with_capacity(window_counts.len());
+    for &count in window_counts {
+        let (columns, rows) = shape(count, grid_columns);
+        let mut block = Block {
+            column: 0,
+            row: 0,
+            columns,
+            rows,
+        };
+        while is_taken(&taken, block) {
+            block.column += 1;
+            if block.column + columns > grid_columns {
+                block.column = 0;
+                block.row += 1;
+            }
+        }
+        taken.resize(taken.len().max((block.row + rows) * grid_columns), false);
+        for cell in cells(block, grid_columns) {
+            taken[cell] = true;
+        }
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Returns the position of each cell a block covers, counting cells row after row
+fn cells(block: Block, grid_columns: usize) -> impl Iterator<Item = usize> {
+    let rows = block.row..block.row + block.rows;
+    rows.flat_map(move |row| {
+        (block.column..block.column + block.columns).map(move |column| row * grid_columns + column)
+    })
+}
+
+/// Returns how many columns and rows a group with `count` windows takes: as close to a square
+/// as its windows allow, and never wider than the grid
+fn shape(count: usize, grid_columns: usize) -> (usize, usize) {
+    let columns = ((count as f32).sqrt().ceil() as usize).clamp(1, grid_columns);
+    (columns, count.div_ceil(columns).max(1))
+}
+
+/// Returns how many columns and rows of the grid the blocks reach
+fn extent(blocks: &[Block]) -> (usize, usize) {
+    let columns = blocks.iter().map(|block| block.column + block.columns);
+    let rows = blocks.iter().map(|block| block.row + block.rows);
+    (columns.max().unwrap_or(0), rows.max().unwrap_or(0))
+}
+
+/// Returns the width and height the blocks take together
+fn size(blocks: &[Block], tile_width: f32) -> (f32, f32) {
+    let (columns, rows) = extent(blocks);
+    let (cell_width, cell_height) = cell_size(tile_width);
+    (span(columns, cell_width), span(rows, cell_height))
+}
+
+/// Returns the width and height of a grid cell: a group holding one tile
+fn cell_size(tile_width: f32) -> (f32, f32) {
+    let width = GROUP_PADDING * 2.0 + tile_width;
+    let height = GROUP_PADDING * 2.0 + HEADER_HEIGHT + tile_height(tile_width);
+    (width, height)
+}
+
+/// Returns the length of a run of cells of one size with the gaps between them
+fn span(cells: usize, size: f32) -> f32 {
+    cells as f32 * size + cells.saturating_sub(1) as f32 * GROUP_GAP
+}
+
+/// Turns the groups' places on the grid into rectangles for each group, header and tile
+///
+/// Every tile sits on the shared grid, so tiles line up across neighboring groups
+fn place(window_counts: &[usize], blocks: &[Block], tile_width: f32) -> Layout {
+    let (cell_width, cell_height) = cell_size(tile_width);
+    let (column_step, row_step) = (cell_width + GROUP_GAP, cell_height + GROUP_GAP);
+    let tile_height = tile_height(tile_width);
+    let groups = blocks.iter().zip(window_counts).map(|(block, &count)| {
+        let area = Rect::new(
+            block.column as f32 * column_step,
+            block.row as f32 * row_step,
+            span(block.columns, cell_width),
+            span(block.rows, cell_height),
+        );
+        let (left, top) = (area.x + GROUP_PADDING, area.y + GROUP_PADDING);
+        let tiles = (0..count).map(|index| {
+            let x = left + (index % block.columns) as f32 * column_step;
+            let y = top + HEADER_HEIGHT + (index / block.columns) as f32 * row_step;
+            Rect::new(x, y, tile_width, tile_height)
+        });
+        // The header lines up with the captions and thumbnails inside the tiles
+        let header_width = area.width - (GROUP_PADDING + TILE_PADDING) * 2.0;
+        Group {
+            area,
+            header: Rect::new(left + TILE_PADDING, top, header_width, HEADER_HEIGHT),
+            tiles: tiles.collect(),
+        }
     });
-    align_bottoms(&mut areas);
-    let groups = areas
-        .iter()
-        .zip(window_counts)
-        .map(|(&(area, _), &count)| {
-            let columns = count.div_ceil(wrapping.rows).max(1);
-            place_group(count, columns, area, tile_width)
-        })
-        .collect();
-    Some(Layout {
-        groups,
+    let (width, height) = size(blocks, tile_width);
+    Layout {
+        groups: groups.collect(),
         width,
         height,
         tile_width,
         overflows: false,
-    })
-}
-
-/// Stretches the last group of each stack down to the bottom of its shelf when the gap is
-/// small, so neighboring groups end on the same line
-fn align_bottoms(areas: &mut [(Rect, f32)]) {
-    for index in 0..areas.len() {
-        let (area, shelf_top) = areas[index];
-        let shelf = areas.iter().filter(|(_, top)| *top == shelf_top);
-        let ends_stack = !shelf
-            .clone()
-            .any(|(other, _)| other.x == area.x && other.y > area.y);
-        if !ends_stack {
-            continue;
-        }
-        let shelf_bottom = shelf.map(|(area, _)| area.bottom()).fold(0.0, f32::max);
-        let gap = shelf_bottom - area.bottom();
-        if gap <= MAX_STRETCH {
-            areas[index].0.height += gap;
-        }
-    }
-}
-
-/// Rates a layout, where lower is better: less empty space, an overall shape closer to the
-/// preferred one, and groups that are blocks rather than strips
-fn rating((width, height): (f32, f32), group_sizes: &[(f32, f32)]) -> f32 {
-    let used_area: f32 = group_sizes
-        .iter()
-        .map(|(width, height)| width * height)
-        .sum();
-    let empty_share = 1.0 - used_area / (width * height);
-    let shape_distance = (width / height / PREFERRED_ASPECT).ln().abs();
-    let group_stretch: f32 = group_sizes
-        .iter()
-        .map(|(width, height)| (width / height).ln().abs())
-        .sum();
-    let average_group_stretch = group_stretch / group_sizes.len().max(1) as f32;
-    empty_share + SHAPE_WEIGHT * shape_distance + GROUP_SHAPE_WEIGHT * average_group_stretch
-}
-
-/// Calls `visit` with each wrapping that fits the space at one tile size, along with the size
-/// it takes and the sizes of its groups, until `visit` asks to stop
-fn for_each_fit(
-    window_counts: &[usize],
-    tile_width: f32,
-    space: Space,
-    mut visit: impl FnMut(Wrapping, (f32, f32), &[(f32, f32)]) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let largest_group = window_counts.iter().copied().max().unwrap_or(1);
-    let mut stacks = Vec::new();
-    // More rows than the largest group has windows would repeat the same layouts
-    for rows in 1..=space.max_rows.min(largest_group).max(1) {
-        let sizes = group_sizes(window_counts, rows, tile_width);
-        for shelf_width in shelf_widths(&sizes, space.max_width) {
-            for stack_height in stack_heights(&sizes) {
-                let wrapping = Wrapping {
-                    rows,
-                    shelf_width,
-                    stack_height,
-                };
-                match walk_shelves(&sizes, wrapping, &mut stacks, |_, _| {}) {
-                    Some(size) if size.1 <= space.max_height => {
-                        visit(wrapping, size, &sizes)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-/// Returns each group's width and height when groups fold into at most `rows` rows
-fn group_sizes(window_counts: &[usize], rows: usize, tile_width: f32) -> Vec<(f32, f32)> {
-    window_counts
-        .iter()
-        .map(|&count| group_size(count, count.div_ceil(rows).max(1), tile_width))
-        .collect()
-}
-
-/// Returns the shelf widths worth trying: the full space, and each width that ends the first
-/// shelf exactly after one of the groups
-fn shelf_widths(group_sizes: &[(f32, f32)], max_width: f32) -> Vec<f32> {
-    let mut widths = vec![max_width];
-    let mut right = -GROUP_GAP;
-    for (width, _) in group_sizes {
-        right += GROUP_GAP + width;
-        if right >= max_width {
-            break;
-        }
-        widths.push(right);
-    }
-    widths
-}
-
-/// Returns the stack heights worth trying: no stacking, the tallest group, and a few of the
-/// shortest groups on top of each other
-fn stack_heights(group_sizes: &[(f32, f32)]) -> Vec<f32> {
-    let heights = group_sizes.iter().map(|size| size.1);
-    let tallest = heights.clone().fold(0.0, f32::max);
-    let shortest = heights.fold(f32::INFINITY, f32::min);
-    let mut limits = vec![0.0, tallest];
-    limits.extend((2..=MAX_STACKED_GROUPS).map(|count| spread(count, shortest, GROUP_GAP)));
-    limits
-}
-
-/// A column of groups on a shelf, one above the other
-struct Stack {
-    left: f32,
-    width: f32,
-    height: f32,
-}
-
-/// Visits each group's rectangle in order, along with the top of its shelf, and returns the
-/// size the groups take together, or nothing if a group is wider than a shelf
-///
-/// A group goes under the first stack on the shelf with room for it, then into a new stack to
-/// the right, then onto a new shelf below. `stacks` is working space, passed in so that trying
-/// many wrappings reuses one list
-fn walk_shelves(
-    group_sizes: &[(f32, f32)],
-    wrapping: Wrapping,
-    stacks: &mut Vec<Stack>,
-    mut visit: impl FnMut(Rect, f32),
-) -> Option<(f32, f32)> {
-    stacks.clear();
-    let (mut shelf_top, mut shelf_height, mut total_width) = (0.0, 0.0_f32, 0.0_f32);
-    for &(width, height) in group_sizes {
-        if width > wrapping.shelf_width {
-            return None;
-        }
-
-        // Only the last stack may widen, because widening another would push its neighbors
-        let last = stacks.len().saturating_sub(1);
-        let open = stacks.iter().enumerate().position(|(index, stack)| {
-            let fits_width = width <= stack.width
-                || (index == last && stack.left + width <= wrapping.shelf_width);
-            fits_width && stack.height + GROUP_GAP + height <= wrapping.stack_height
-        });
-        let index = open.unwrap_or_else(|| {
-            let mut left = stacks
-                .last()
-                .map_or(0.0, |stack| stack.left + stack.width + GROUP_GAP);
-            if left > 0.0 && left + width > wrapping.shelf_width {
-                shelf_top += shelf_height + GROUP_GAP;
-                shelf_height = 0.0;
-                stacks.clear();
-                left = 0.0;
-            }
-            stacks.push(Stack {
-                left,
-                width: 0.0,
-                height: 0.0,
-            });
-            stacks.len() - 1
-        });
-
-        let stack = &mut stacks[index];
-        let top_in_shelf = if stack.height > 0.0 {
-            stack.height + GROUP_GAP
-        } else {
-            0.0
-        };
-        let area = Rect::new(stack.left, shelf_top + top_in_shelf, width, height);
-        visit(area, shelf_top);
-        stack.width = stack.width.max(width);
-        stack.height = top_in_shelf + height;
-        shelf_height = shelf_height.max(stack.height);
-        total_width = total_width.max(area.right());
-    }
-    Some((total_width, shelf_top + shelf_height))
-}
-
-/// Returns the width and height of a group with `count` windows in `columns` columns
-fn group_size(count: usize, columns: usize, tile_width: f32) -> (f32, f32) {
-    let rows = count.div_ceil(columns).max(1);
-    let width = GROUP_PADDING * 2.0 + spread(columns, tile_width, TILE_GAP);
-    let height =
-        GROUP_PADDING * 2.0 + HEADER_HEIGHT + spread(rows, tile_height(tile_width), TILE_GAP);
-    (width, height)
-}
-
-/// Returns the length of `count` items of one size separated by gaps
-fn spread(count: usize, size: f32, gap: f32) -> f32 {
-    count as f32 * size + (count as f32 - 1.0) * gap
-}
-
-/// Places one group's header and tiles inside its rectangle, spreading the rows of tiles
-/// apart if the rectangle was stretched taller than the group needs
-fn place_group(count: usize, columns: usize, area: Rect, tile_width: f32) -> Group {
-    let tile_height = tile_height(tile_width);
-    let rows = count.div_ceil(columns).max(1);
-    let spare_height = area.height - group_size(count, columns, tile_width).1;
-    let row_gap = TILE_GAP + spare_height / (rows as f32 - 1.0).max(1.0);
-    let (left, top) = (area.x + GROUP_PADDING, area.y + GROUP_PADDING);
-    let tiles = (0..count)
-        .map(|index| {
-            let x = left + (index % columns) as f32 * (tile_width + TILE_GAP);
-            let y = top + HEADER_HEIGHT + (index / columns) as f32 * (tile_height + row_gap);
-            Rect::new(x, y, tile_width, tile_height)
-        })
-        .collect();
-    // The header lines up with the captions and thumbnails inside the tiles
-    let header_width = area.width - (GROUP_PADDING + TILE_PADDING) * 2.0;
-    Group {
-        area,
-        header: Rect::new(left + TILE_PADDING, top, header_width, HEADER_HEIGHT),
-        tiles,
     }
 }
 
@@ -551,66 +412,58 @@ mod tests {
     }
 
     #[test]
-    fn short_groups_stack_beside_a_tall_one_instead_of_leaving_gaps() {
+    fn a_group_is_as_square_as_its_windows_allow() {
+        let shapes = [1, 2, 3, 4, 5, 6, 7, 9, 10].map(|count| shape(count, 9));
+        let expected = [
+            (1, 1),
+            (2, 1),
+            (2, 2),
+            (2, 2),
+            (3, 2),
+            (3, 2),
+            (3, 3),
+            (3, 3),
+            (4, 3),
+        ];
+        assert_eq!(shapes, expected);
+        assert_eq!(shape(9, 2), (2, 5));
+    }
+
+    #[test]
+    fn groups_fill_a_row_left_to_right_before_starting_the_next() {
         let layout = layout(&[4, 1, 1, 1, 1], 3145.0, 1150.0);
-        let used: f32 = layout
-            .groups
-            .iter()
-            .map(|group| group.area.width * group.area.height)
-            .sum();
+        let areas: Vec<Rect> = layout.groups.iter().map(|group| group.area).collect();
         assert_eq!(layout.tile_width, f32::from(MAX_TILE_WIDTH));
-        assert!(layout.width > layout.height);
-        assert!(used / (layout.width * layout.height) > 0.9);
-        assert_eq!(layout.groups[1].area.x, layout.groups[2].area.x);
-        assert!(layout.groups[2].area.y > layout.groups[1].area.y);
+        assert_eq!((areas[1].y, areas[2].y), (areas[0].y, areas[0].y));
+        assert!(areas[1].x > areas[0].x && areas[2].x > areas[1].x);
+        assert_eq!((areas[3].x, areas[4].x), (areas[1].x, areas[2].x));
+        assert!(areas[3].y > areas[1].y && areas[3].y == areas[4].y);
     }
 
     #[test]
-    fn a_two_row_group_lines_up_with_the_groups_stacked_beside_it() {
+    fn tiles_line_up_across_neighboring_groups() {
         let layout = layout(&[4, 1, 1, 1, 1], 3145.0, 1150.0);
-        let (folded, lower) = (&layout.groups[0], &layout.groups[2]);
-        assert_eq!(folded.area.bottom(), lower.area.bottom());
-        assert_eq!(folded.tiles[2].y, lower.tiles[0].y);
+        let (square, lower) = (&layout.groups[0], &layout.groups[3]);
+        assert_eq!(square.area.bottom(), lower.area.bottom());
+        assert_eq!(square.tiles[2].y, lower.tiles[0].y);
     }
 
     #[test]
-    fn a_much_shorter_group_is_not_stretched() {
+    fn a_small_group_takes_the_first_free_place_even_above_an_earlier_group() {
+        let blocks = pack(&[1, 1, 4, 1], 3);
+        let places: Vec<(usize, usize)> = blocks
+            .iter()
+            .map(|block| (block.column, block.row))
+            .collect();
+        assert_eq!(places, [(0, 0), (1, 0), (0, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn a_much_smaller_group_keeps_its_own_size() {
         let layout = layout(&[9, 1], 3145.0, 1150.0);
         let (tall, short) = (&layout.groups[0], &layout.groups[1]);
         assert_eq!(tall.area.y, short.area.y);
         assert!(short.area.height < tall.area.height / 2.0);
-    }
-
-    #[test]
-    fn the_same_groups_take_the_same_space_in_any_order() {
-        let orders = [
-            [4, 1, 1, 1, 1],
-            [1, 4, 1, 1, 1],
-            [1, 1, 4, 1, 1],
-            [1, 1, 1, 4, 1],
-            [1, 1, 1, 1, 4],
-        ];
-        for (max_width, max_height) in [(3124.0, 1173.0), (1726.0, 856.0)] {
-            let first = layout(&orders[0], max_width, max_height);
-            for order in &orders[1..] {
-                let other = layout(order, max_width, max_height);
-                assert_eq!(other.tile_width, first.tile_width, "{order:?}");
-                assert_eq!(
-                    (other.width, other.height),
-                    (first.width, first.height),
-                    "{order:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_short_group_fills_the_gap_beside_an_earlier_one() {
-        let layout = layout(&[1, 4, 1], 3124.0, 1173.0);
-        let (first, tall, last) = (&layout.groups[0], &layout.groups[1], &layout.groups[2]);
-        assert_eq!(last.area.x, first.area.x);
-        assert!(last.area.y > first.area.y);
-        assert!(tall.area.x > first.area.x);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use windows::Win32::Foundation::HWND;
 use crate::app_info::AppIcon;
 use crate::palette::Palette;
 use crate::recency;
-use crate::shelves::{self, Layout, Rect};
+use crate::shelves::{self, Group, Rect};
 use crate::theme::{self, Theme};
 use crate::window_list::{self, App};
 
@@ -173,21 +173,24 @@ pub fn arrange(
     if let Some(accent) = theme::accent_color() {
         palette.selection = accent;
     }
-    let (labels, icons) = headers(&layout, apps);
+    let mut groups: Vec<(&Group, &App)> = layout.groups.iter().zip(apps).collect();
+    // Numbers and Tab follow the groups as they read on screen, which is not always the order
+    // they were last used in
+    groups.sort_by(|(a, _), (b, _)| {
+        let rows = a.area.y.total_cmp(&b.area.y);
+        rows.then(a.area.x.total_cmp(&b.area.x))
+    });
+    let (labels, icons) = headers(&groups);
     let bar_top = PADDING + layout.height + BAR_GAP;
     Arrangement {
         width: layout.width + PADDING * 2.0,
         height: layout.height + PADDING * 2.0 + BOTTOM_BAR_HEIGHT,
         palette,
         dpi,
-        groups: layout
-            .groups
-            .iter()
-            .map(|group| place(group.area))
-            .collect(),
+        groups: groups.iter().map(|(group, _)| place(group.area)).collect(),
         labels,
         icons,
-        tiles: tiles(&layout, apps),
+        tiles: tiles(&groups),
         selected: 0,
         hovered: None,
         pressed: false,
@@ -196,9 +199,9 @@ pub fn arrange(
 }
 
 /// Lists every window's tile in the order the selection steps through them
-fn tiles(layout: &Layout, apps: &[App]) -> Vec<Tile> {
+fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
     let mut tiles = Vec::new();
-    for (index, (group, app)) in layout.groups.iter().zip(apps).enumerate() {
+    for (index, (group, app)) in groups.iter().enumerate() {
         for (&area, &window) in group.tiles.iter().zip(&app.windows) {
             tiles.push(Tile {
                 window,
@@ -215,9 +218,9 @@ fn tiles(layout: &Layout, apps: &[App]) -> Vec<Tile> {
 }
 
 /// Describes each group's header: its number at the right, then its icon and app name
-fn headers(layout: &Layout, apps: &[App]) -> (Vec<Label>, Vec<Icon>) {
+fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>) {
     let (mut labels, mut icons) = (Vec::new(), Vec::new());
-    for (index, (group, app)) in layout.groups.iter().zip(apps).enumerate() {
+    for (index, (group, app)) in groups.iter().enumerate() {
         let mut header = place(group.header);
         if index < NUMBERED_GROUPS {
             labels.push(Label {
@@ -335,6 +338,27 @@ mod tests {
         assert_eq!(arrangement.selected, 2);
         arrangement.select_window(handle(9));
         assert_eq!(arrangement.selected, 2);
+    }
+
+    #[test]
+    fn groups_are_numbered_as_they_read_on_screen() {
+        let handle = |number: usize| HWND(number as *mut _);
+        let mut apps = [app(1), app(1), app(4), app(1)];
+        for (index, app) in apps.iter_mut().enumerate() {
+            app.windows = vec![handle(index); app.windows.len()];
+        }
+        let arrangement = arrange(&apps, 1400.0, 1100.0, Theme::Dark, 96.0);
+        let reads_in_order = arrangement
+            .groups
+            .windows(2)
+            .all(|pair| pair[0].y < pair[1].y || (pair[0].y == pair[1].y && pair[0].x < pair[1].x));
+        assert!(reads_in_order);
+        let apps_in_order: Vec<usize> = arrangement
+            .tiles
+            .iter()
+            .map(|tile| tile.window.0 as usize)
+            .collect();
+        assert_eq!(apps_in_order, [0, 1, 3, 2, 2, 2, 2]);
     }
 
     #[test]

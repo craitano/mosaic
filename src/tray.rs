@@ -10,20 +10,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, MF_STRING, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NULL, WM_SETTINGCHANGE, WNDCLASSW,
-    WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, MF_CHECKED, MF_STRING,
+    MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NULL,
+    WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{Result, w};
 
+use crate::keyboard_hook;
 use crate::theme::Theme;
 use crate::tray_icon;
 
 const ICON_ID: u32 = 1;
 const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const QUIT_COMMAND: usize = 1;
+const REPLACE_COMMAND: usize = 2;
 const TOOLTIP: &str = "Mosaic";
 
 /// Data owned by the tray window and freed when it is destroyed
@@ -143,6 +145,17 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
     // SAFETY: `window` is the live tray window, and `menu` is valid until destroyed here
     unsafe {
         let menu = CreatePopupMenu()?;
+        let replacing = if keyboard_hook::enabled() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | replacing,
+            REPLACE_COMMAND,
+            w!("Replace Alt+Tab"),
+        )?;
         AppendMenuW(menu, MF_STRING, QUIT_COMMAND, w!("Quit Mosaic"))?;
 
         // Without foreground the menu would not dismiss when clicking elsewhere
@@ -160,8 +173,10 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         DestroyMenu(menu)?;
 
-        if command.0 as usize == QUIT_COMMAND {
-            DestroyWindow(window)?;
+        match command.0 as usize {
+            QUIT_COMMAND => DestroyWindow(window)?,
+            REPLACE_COMMAND => keyboard_hook::set_enabled(!keyboard_hook::enabled()),
+            _ => {}
         }
     }
     Ok(())

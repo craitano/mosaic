@@ -23,11 +23,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
-    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -48,6 +48,9 @@ const COMMANDS: [Command; 4] = [
     Command::Commit,
     Command::Cancel,
 ];
+const OPEN_TIMER: usize = 1;
+// How long Alt+Tab waits before showing the switcher, so that a quick tap switches without it
+const OPEN_DELAY_MS: u32 = 150;
 const DEFAULT_DPI: f32 = 96.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
@@ -76,6 +79,8 @@ struct State {
     thumbnails: Vec<Option<Thumbnail>>,
     canvas: Option<Canvas>,
     arrangement: Option<Arrangement>,
+    // The direction of an Alt+Tab that has not shown the switcher yet
+    waiting: Option<bool>,
 }
 
 thread_local! {
@@ -135,12 +140,41 @@ fn obey(window: HWND, command: Command) {
     // SAFETY: this call takes only a window handle
     let open = unsafe { IsWindowVisible(window) }.as_bool();
     let backward = command == Command::Backward;
-    match command {
-        Command::Forward | Command::Backward if open => move_selection(window, VK_TAB, backward),
-        Command::Forward | Command::Backward => show(window, backward),
-        Command::Commit if open => switch_to_selected(window),
-        Command::Cancel if open => hide(window),
-        Command::Commit | Command::Cancel => {}
+    let waiting = stop_waiting(window);
+    match (command, waiting) {
+        (Command::Forward | Command::Backward, None) if !open => wait_to_show(window, backward),
+        (Command::Forward | Command::Backward, _) => {
+            if let Some(first) = waiting {
+                show(window, first);
+            }
+            move_selection(window, VK_TAB, backward);
+        }
+        (Command::Commit, _) if open => switch_to_selected(window),
+        (Command::Commit, Some(first)) => quick_switch(first),
+        (Command::Cancel, _) if open => hide(window),
+        (Command::Commit | Command::Cancel, _) => {}
+    }
+}
+
+/// Holds back showing the switcher for a moment, in case Alt is released first
+fn wait_to_show(window: HWND, backward: bool) {
+    STATE.with_borrow_mut(|state| state.waiting = Some(backward));
+    // SAFETY: this call takes no pointers, and `window` is live
+    unsafe { SetTimer(Some(window), OPEN_TIMER, OPEN_DELAY_MS, None) };
+}
+
+/// Stops holding back the switcher, returning the direction of the Alt+Tab it was held for
+fn stop_waiting(window: HWND) -> Option<bool> {
+    // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
+    let _ = unsafe { KillTimer(Some(window), OPEN_TIMER) };
+    STATE.with_borrow_mut(|state| state.waiting.take())
+}
+
+/// Switches straight to the window the switcher would have opened on
+fn quick_switch(backward: bool) {
+    recency::note_foreground();
+    if let Some(target) = window_list::quick_switch_window(backward) {
+        activate(target);
     }
 }
 
@@ -174,7 +208,8 @@ fn set_window_attribute<T>(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: &
     }
 }
 
-/// Shows the window centered on the monitor the mouse pointer is on, with the last-used window selected
+/// Shows the window centered on the monitor the mouse pointer is on, with the window a quick
+/// switch would go to selected
 fn show(window: HWND, backward: bool) {
     let Some((work_area, dpi)) = pointer_monitor() else {
         return;
@@ -185,13 +220,10 @@ fn show(window: HWND, backward: bool) {
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
 
     let scale = dpi / DEFAULT_DPI;
-    let (apps, last_used) = window_list::windows_by_app().unwrap_or_default();
+    let (apps, quick_switch) = window_list::windows_by_app(backward).unwrap_or_default();
     let (max_width, max_height) = available_space(work_area, scale);
     let mut arrangement = arrange::arrange(&apps, max_width, max_height, theme, dpi);
-    // A quick Alt+Tab goes back to the previous window, like the built-in switcher
-    if backward {
-        arrangement.select(arrangement.tiles.len().saturating_sub(1));
-    } else if let Some(window) = last_used {
+    if let Some(window) = quick_switch {
         arrangement.select_window(window);
     }
     let area = centered_rect(
@@ -353,15 +385,20 @@ fn switch_to_selected(window: HWND) {
     let selected =
         STATE.with_borrow(|state| Some(state.arrangement.as_ref()?.selected_tile()?.window));
     if let Some(target) = selected {
-        // SAFETY: these calls take only a window handle, and stale handles simply fail
-        unsafe {
-            if IsIconic(target).as_bool() {
-                let _ = ShowWindow(target, SW_RESTORE);
-            }
-        }
-        bring_to_front(target);
+        activate(target);
     }
     hide(window);
+}
+
+/// Brings a window to the front, restoring it if minimized
+fn activate(target: HWND) {
+    // SAFETY: these calls take only a window handle, and stale handles simply fail
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+    }
+    bring_to_front(target);
 }
 
 /// Converts a rectangle from device-independent pixels to the monitor's pixels
@@ -454,6 +491,11 @@ unsafe extern "system" fn window_proc(
         COMMAND_MESSAGE => {
             if let Some(&command) = COMMANDS.get(wparam.0) {
                 obey(window, command);
+            }
+        }
+        WM_TIMER if wparam.0 == OPEN_TIMER => {
+            if let Some(backward) = stop_waiting(window) {
+                show(window, backward);
             }
         }
         // Keys arrive as system keys while Alt is held

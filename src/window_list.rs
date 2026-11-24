@@ -50,12 +50,10 @@ pub struct App {
 }
 
 /// Returns the windows Mosaic would show, grouped by app, most recently used first, along with
-/// the window used before the one in front
-pub fn windows_by_app() -> Result<(Vec<App>, Option<HWND>)> {
-    let mut windows = switchable_windows()?;
-    // Windows not used since Mosaic started come last and keep their front-to-back order
-    windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
-    let last_used = last_used(&windows);
+/// the window a quick switch would go to
+pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
+    let windows = windows_by_recency()?;
+    let quick_switch = quick_switch(&windows, backward);
     let by_program = windows.into_iter().map(|window| {
         let process = process_info(app_process_id(window));
         ((process.app, process.path), window)
@@ -71,7 +69,30 @@ pub fn windows_by_app() -> Result<(Vec<App>, Option<HWND>)> {
             }
         })
         .collect();
-    Ok((apps, last_used))
+    Ok((apps, quick_switch))
+}
+
+/// Returns the window a quick switch would go to
+pub fn quick_switch_window(backward: bool) -> Option<HWND> {
+    quick_switch(&windows_by_recency().ok()?, backward)
+}
+
+/// Returns the windows Mosaic would show, most recently used first
+fn windows_by_recency() -> Result<Vec<HWND>> {
+    let mut windows = switchable_windows()?;
+    // Windows not used since Mosaic started come last and keep their front-to-back order
+    windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
+    Ok(windows)
+}
+
+/// Returns the window a quick switch goes to, given the windows most recently used first: the
+/// last-used one, or the least recently used one when going backward
+fn quick_switch(windows: &[HWND], backward: bool) -> Option<HWND> {
+    if backward {
+        windows.last().copied()
+    } else {
+        last_used(windows)
+    }
 }
 
 /// Returns the most recently used window that is not the one in front, given the windows most

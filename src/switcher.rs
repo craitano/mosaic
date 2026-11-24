@@ -1,7 +1,8 @@
-//! The switcher window, opened for now by a temporary developer hotkey
+//! The switcher window, opened and driven by the keyboard hook
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -17,18 +18,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    GetKeyState, INPUT, INPUT_MOUSE, SendInput, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
-    IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MessageBoxW, RegisterClassW, SW_HIDE,
-    SW_RESTORE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_THICKFRAME,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, Result, w};
 
 use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
 use crate::canvas::Canvas;
@@ -40,14 +41,34 @@ use crate::theme::Theme;
 use crate::thumbnails::Thumbnail;
 use crate::window_list;
 
-const HOTKEY_ID: i32 = 1;
-const HOTKEY_KEY: u32 = 'K' as u32;
-const HOTKEY_NAME: &str = "Ctrl+Alt+K";
+const COMMAND_MESSAGE: u32 = WM_APP + 1;
+const COMMANDS: [Command; 4] = [
+    Command::Forward,
+    Command::Backward,
+    Command::Commit,
+    Command::Cancel,
+];
 const DEFAULT_DPI: f32 = 96.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
 // Set in a mouse message's wParam while the left button is held
 const LEFT_BUTTON_HELD: usize = 0x0001;
+
+/// What the keyboard hook can ask of the switcher
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    /// Open the switcher, or step to the next window if it is open
+    Forward,
+    /// Open the switcher, or step to the previous window if it is open
+    Backward,
+    /// Switch to the selected window
+    Commit,
+    /// Close the switcher without switching
+    Cancel,
+}
+
+// The switcher window's handle, for other threads to post to
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Default)]
 struct State {
@@ -61,7 +82,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-/// Creates the hidden switcher window and registers its hotkey
+/// Creates the hidden switcher window
 pub fn create() -> Result<()> {
     // SAFETY: `class` and the strings outlive their calls
     let window = unsafe {
@@ -97,35 +118,29 @@ pub fn create() -> Result<()> {
         )?
     };
     apply_backdrop(window)?;
-
-    // SAFETY: `window` is the live window created above
-    let registered = unsafe {
-        RegisterHotKey(
-            Some(window),
-            HOTKEY_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            HOTKEY_KEY,
-        )
-    };
-    // Another app holding the hotkey shouldn't stop the tray app from running
-    if registered.is_err() {
-        warn_hotkey_taken();
-    }
+    WINDOW.store(window.0 as isize, Ordering::Relaxed);
     Ok(())
 }
 
-/// Tells the user the hotkey couldn't be registered, since release builds have no console
-fn warn_hotkey_taken() {
-    let text = format!("{HOTKEY_NAME} is already used by another app, so it won't open Mosaic\0");
-    let text: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: `text` is null-terminated and outlives the call
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            w!("Mosaic"),
-            MB_ICONWARNING | MB_OK,
-        );
+/// Asks the switcher to do something, from any thread
+pub fn send(command: Command) {
+    let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut c_void);
+    let command = WPARAM(command as usize);
+    // SAFETY: this call takes no pointers, and posting to a missing window simply fails
+    let _ = unsafe { PostMessageW(Some(window), COMMAND_MESSAGE, command, LPARAM(0)) };
+}
+
+/// Does what the keyboard hook asked
+fn obey(window: HWND, command: Command) {
+    // SAFETY: this call takes only a window handle
+    let open = unsafe { IsWindowVisible(window) }.as_bool();
+    let backward = command == Command::Backward;
+    match command {
+        Command::Forward | Command::Backward if open => move_selection(window, VK_TAB, backward),
+        Command::Forward | Command::Backward => show(window, backward),
+        Command::Commit if open => switch_to_selected(window),
+        Command::Cancel if open => hide(window),
+        Command::Commit | Command::Cancel => {}
     }
 }
 
@@ -159,18 +174,8 @@ fn set_window_attribute<T>(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: &
     }
 }
 
-/// Opens the switcher if it is hidden and hides it if it is open
-fn toggle(window: HWND) {
-    // SAFETY: this call takes only a window handle
-    if unsafe { IsWindowVisible(window) }.as_bool() {
-        hide(window);
-    } else {
-        show(window);
-    }
-}
-
-/// Shows the window centered on the monitor the mouse pointer is on
-fn show(window: HWND) {
+/// Shows the window centered on the monitor the mouse pointer is on, with the last-used window selected
+fn show(window: HWND, backward: bool) {
     let Some((work_area, dpi)) = pointer_monitor() else {
         return;
     };
@@ -183,8 +188,10 @@ fn show(window: HWND) {
     let (apps, last_used) = window_list::windows_by_app().unwrap_or_default();
     let (max_width, max_height) = available_space(work_area, scale);
     let mut arrangement = arrange::arrange(&apps, max_width, max_height, theme, dpi);
-    // A quick open and Enter goes back to the previous window, like the built-in switcher
-    if let Some(window) = last_used {
+    // A quick Alt+Tab goes back to the previous window, like the built-in switcher
+    if backward {
+        arrangement.select(arrangement.tiles.len().saturating_sub(1));
+    } else if let Some(window) = last_used {
         arrangement.select_window(window);
     }
     let area = centered_rect(
@@ -210,6 +217,21 @@ fn show(window: HWND) {
         );
         // The window keeps its last drawing when its size is unchanged
         let _ = InvalidateRect(Some(window), None, true);
+    }
+    bring_to_front(window);
+}
+
+/// Gives a window the keyboard focus
+fn bring_to_front(window: HWND) {
+    // Windows lets an app take the focus only if the last input came from it, and the keys that
+    // drive the switcher never reach it, so an input that does nothing is sent first
+    let nothing = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: the input outlives the call, the size matches it, and a stale handle simply fails
+    unsafe {
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
         let _ = SetForegroundWindow(window);
     }
 }
@@ -237,14 +259,13 @@ fn handle_key(window: HWND, key: VIRTUAL_KEY) {
     match key {
         VK_ESCAPE => hide(window),
         VK_RETURN => switch_to_selected(window),
-        _ => move_selection(window, key),
+        // SAFETY: this call takes no pointers
+        _ => move_selection(window, key, unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0),
     }
 }
 
 /// Moves the selection if the key is one that moves it
-fn move_selection(window: HWND, key: VIRTUAL_KEY) {
-    // SAFETY: this call takes no pointers
-    let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
+fn move_selection(window: HWND, key: VIRTUAL_KEY, shift: bool) {
     let moved = STATE.with_borrow_mut(|state| {
         let arrangement = state.arrangement.as_mut()?;
         let target = navigation::target(&arrangement.tiles, arrangement.selected, key, shift)?;
@@ -332,14 +353,13 @@ fn switch_to_selected(window: HWND) {
     let selected =
         STATE.with_borrow(|state| Some(state.arrangement.as_ref()?.selected_tile()?.window));
     if let Some(target) = selected {
-        // The switcher still has focus here, which is what lets it hand focus to another window
         // SAFETY: these calls take only a window handle, and stale handles simply fail
         unsafe {
             if IsIconic(target).as_bool() {
                 let _ = ShowWindow(target, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(target);
         }
+        bring_to_front(target);
     }
     hide(window);
 }
@@ -431,15 +451,22 @@ unsafe extern "system" fn window_proc(
         WM_NCCALCSIZE if wparam.0 != 0 => {}
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_PAINT => paint(window),
-        WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => toggle(window),
-        WM_KEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
+        COMMAND_MESSAGE => {
+            if let Some(&command) = COMMANDS.get(wparam.0) {
+                obey(window, command);
+            }
+        }
+        // Keys arrive as system keys while Alt is held
+        WM_KEYDOWN | WM_SYSKEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
+        // Left to Windows, these would open the window menu or beep
+        WM_SYSKEYUP | WM_SYSCHAR => {}
         WM_MOUSEMOVE | WM_LBUTTONDOWN => {
             let pressed = wparam.0 & LEFT_BUTTON_HELD != 0;
             point(window, pointer_position(lparam), pressed);
         }
         WM_MOUSELEAVE => set_pointed(window, None, false),
         WM_LBUTTONUP => click(window, pointer_position(lparam)),
-        // Without focus Esc can't reach the window, so it must not stay on screen
+        // A switcher left open behind another window would be easy to lose
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),
         // SAFETY: the arguments are passed through unchanged from Windows

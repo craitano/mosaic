@@ -5,6 +5,7 @@
 mod app_info;
 mod arrange;
 mod canvas;
+mod keyboard_hook;
 mod navigation;
 mod painter;
 mod palette;
@@ -32,6 +33,7 @@ fn main() -> Result<()> {
     tray::create()?;
     switcher::create()?;
     recency::start();
+    keyboard_hook::start();
     run_message_loop();
     Ok(())
 }

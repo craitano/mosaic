@@ -23,6 +23,7 @@ pub struct Palette {
     pub hover: Color,
     pub pressed: Color,
     pub divider: Color,
+    pub other_monitor: Color,
 }
 
 impl Palette {
@@ -35,6 +36,7 @@ impl Palette {
         hover: Color(0xFFFFFF1C),
         pressed: Color(0xFFFFFF0F),
         divider: Color(0xFFFFFF1F),
+        other_monitor: Color(0xFFFFFF4D),
     };
 
     pub const LIGHT: Self = Self {
@@ -46,6 +48,7 @@ impl Palette {
         hover: Color(0x00000014),
         pressed: Color(0x0000000A),
         divider: Color(0x0000001F),
+        other_monitor: Color(0x00000040),
     };
 
     /// Returns the default palette for a Windows color mode

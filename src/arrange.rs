@@ -5,6 +5,7 @@ use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 
 use crate::app_info::AppIcon;
+use crate::monitors::{MonitorIcon, Monitors};
 use crate::palette::Palette;
 use crate::recency;
 use crate::shelves::{self, Group, Rect};
@@ -33,6 +34,7 @@ pub struct Tile {
     pub title: String,
     pub last_active: Option<String>,
     pub icon: Option<Rc<AppIcon>>,
+    pub monitor: Option<MonitorIcon>,
 }
 
 pub struct Icon {
@@ -200,6 +202,7 @@ pub fn arrange(
 
 /// Lists every window's tile in the order the selection steps through them
 fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
+    let monitors = Monitors::connected();
     let mut tiles = Vec::new();
     for (index, (group, app)) in groups.iter().enumerate() {
         for (&area, &window) in group.tiles.iter().zip(&app.windows) {
@@ -211,6 +214,7 @@ fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
                 last_active: recency::last_active(window)
                     .map(|time| recency::describe(time.elapsed())),
                 icon: app.icon.clone(),
+                monitor: monitors.icon(window),
             });
         }
     }
@@ -243,7 +247,7 @@ fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>) {
 }
 
 /// Splits `width` off the left of an area, returning that part and shrinking the rest
-fn take_left(area: &mut Rect, width: f32, gap: f32) -> Rect {
+pub fn take_left(area: &mut Rect, width: f32, gap: f32) -> Rect {
     let taken = Rect { width, ..*area };
     area.x += width + gap;
     area.width -= width + gap;
@@ -251,7 +255,7 @@ fn take_left(area: &mut Rect, width: f32, gap: f32) -> Rect {
 }
 
 /// Splits `width` off the right of an area, returning that part and shrinking the rest
-fn take_right(area: &mut Rect, width: f32, gap: f32) -> Rect {
+pub fn take_right(area: &mut Rect, width: f32, gap: f32) -> Rect {
     area.width -= width + gap;
     Rect {
         x: area.right() + gap,

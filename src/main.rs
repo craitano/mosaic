@@ -6,6 +6,7 @@ mod app_info;
 mod arrange;
 mod canvas;
 mod keyboard_hook;
+mod monitors;
 mod navigation;
 mod painter;
 mod palette;

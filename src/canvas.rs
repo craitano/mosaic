@@ -2,7 +2,8 @@
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -27,18 +28,22 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
+use windows_numerics::Vector2;
 
 use crate::app_info::AppIcon;
 use crate::palette::Color;
 use crate::shelves::Rect;
 
 const MAX_COLOR_PART: f32 = 255.0;
+const TEXT: PCWSTR = w!("Segoe UI Variable Text");
+const SYMBOLS: PCWSTR = w!("Segoe Fluent Icons");
 const TRANSPARENT: Color = Color(0x00000000);
 const GROUP_NAME_SIZE: f32 = 12.0;
 const CAPTION_SIZE: f32 = 11.0;
 const BADGE_SIZE: f32 = 10.0;
 const BAR_TITLE_SIZE: f32 = 13.0;
+const SYMBOL_SIZE: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 pub enum Font {
@@ -46,15 +51,17 @@ pub enum Font {
     Caption,
     Badge,
     BarTitle,
+    Symbol,
 }
 
 pub struct Canvas {
+    factory: ID2D1Factory,
     target: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     text_factory: IDWriteFactory,
     images: IWICImagingFactory,
     // One format for each `Font`, in the order they are declared
-    formats: [IDWriteTextFormat; 4],
+    formats: [IDWriteTextFormat; 5],
 }
 
 impl Canvas {
@@ -73,7 +80,7 @@ impl Canvas {
         };
         // SAFETY: the property structs and the color outlive their calls, `window` is live, and
         // COM is initialized on this thread before the image factory is created
-        let (target, brush, text_factory, images) = unsafe {
+        let (factory, target, brush, text_factory, images) = unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateHwndRenderTarget(&properties, &window_properties)?;
             // Colored subpixel smoothing leaves fringes on a see-through window
@@ -82,22 +89,30 @@ impl Canvas {
             let text_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
             let images = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            (target, brush, text_factory, images)
+            (factory, target, brush, text_factory, images)
         };
 
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let formats = [
-            text_format(&text_factory, DWRITE_FONT_WEIGHT_SEMI_BOLD, GROUP_NAME_SIZE)?,
-            text_format(&text_factory, normal, CAPTION_SIZE)?,
-            text_format(&text_factory, normal, BADGE_SIZE)?,
-            text_format(&text_factory, normal, BAR_TITLE_SIZE)?,
+            text_format(
+                &text_factory,
+                TEXT,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                GROUP_NAME_SIZE,
+            )?,
+            text_format(&text_factory, TEXT, normal, CAPTION_SIZE)?,
+            text_format(&text_factory, TEXT, normal, BADGE_SIZE)?,
+            text_format(&text_factory, TEXT, normal, BAR_TITLE_SIZE)?,
+            text_format(&text_factory, SYMBOLS, normal, SYMBOL_SIZE)?,
         ];
         // SAFETY: the formats are live, and these calls take no pointers
         unsafe {
             formats[Font::Badge as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            formats[Font::Symbol as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             formats[Font::BarTitle as usize].SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         }
         Ok(Self {
+            factory,
             target,
             brush,
             text_factory,
@@ -139,6 +154,37 @@ impl Canvas {
             self.target
                 .DrawRoundedRectangle(&shape, self.brush(color), line_width, None);
         }
+    }
+
+    /// Draws a shield that fills an area
+    pub fn shield(&self, area: Rect, fill: Color, outline: Color) -> Result<()> {
+        // Points are given as fractions of the area
+        let point = |x: f32, y: f32| Vector2 {
+            X: area.x + x * area.width,
+            Y: area.y + y * area.height,
+        };
+        let curve = |point1, point2, point3| D2D1_BEZIER_SEGMENT {
+            point1,
+            point2,
+            point3,
+        };
+        // SAFETY: the factory and target are live, and the curves outlive their calls
+        unsafe {
+            let shape = self.factory.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            sink.BeginFigure(point(0.5, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(point(1.0, 0.16));
+            sink.AddLine(point(1.0, 0.5));
+            sink.AddBezier(&curve(point(1.0, 0.78), point(0.72, 0.93), point(0.5, 1.0)));
+            sink.AddBezier(&curve(point(0.28, 0.93), point(0.0, 0.78), point(0.0, 0.5)));
+            sink.AddLine(point(0.0, 0.16));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.target.FillGeometry(&shape, self.brush(fill), None);
+            self.target
+                .DrawGeometry(&shape, self.brush(outline), 1.0, None);
+        }
+        Ok(())
     }
 
     /// Draws text inside an area, cutting off whatever does not fit
@@ -233,6 +279,7 @@ impl Canvas {
 /// Creates a format for one line of text that ends with an ellipsis when it is too long
 fn text_format(
     factory: &IDWriteFactory,
+    family: PCWSTR,
     weight: DWRITE_FONT_WEIGHT,
     size: f32,
 ) -> Result<IDWriteTextFormat> {
@@ -243,7 +290,7 @@ fn text_format(
     // SAFETY: the strings are constants, and `trimming` outlives the call
     unsafe {
         let format = factory.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
+            family,
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

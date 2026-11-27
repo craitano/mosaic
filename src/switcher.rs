@@ -53,6 +53,8 @@ const COMMANDS: [Command; 6] = [
 const OPEN_TIMER: usize = 1;
 // How long Alt+Tab waits before showing the switcher, so that a quick tap switches without it
 const OPEN_DELAY_MS: u32 = 150;
+// How solid a minimized window's thumbnail is, out of 255
+const MINIMIZED_OPACITY: u8 = 110;
 const DEFAULT_DPI: f32 = 96.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
@@ -312,7 +314,12 @@ fn show_thumbnails(window: HWND, tiles: &[Tile], scale: f32) -> Vec<Option<Thumb
         .iter()
         .map(|tile| {
             let area = to_pixels(shelves::thumbnail_area(tile.area), scale);
-            Thumbnail::show(window, tile.window, area).ok()
+            let opacity = if tile.state.minimized {
+                MINIMIZED_OPACITY
+            } else {
+                u8::MAX
+            };
+            Thumbnail::show(window, tile.window, area, opacity).ok()
         })
         .collect()
 }

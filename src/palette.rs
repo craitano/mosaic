@@ -24,6 +24,8 @@ pub struct Palette {
     pub pressed: Color,
     pub divider: Color,
     pub other_monitor: Color,
+    pub warning: Color,
+    pub shield: Color,
 }
 
 impl Palette {
@@ -37,6 +39,8 @@ impl Palette {
         pressed: Color(0xFFFFFF0F),
         divider: Color(0xFFFFFF1F),
         other_monitor: Color(0xFFFFFF4D),
+        warning: Color(0xFCE100FF),
+        shield: Color(0x7CC7F5FF),
     };
 
     pub const LIGHT: Self = Self {
@@ -49,6 +53,8 @@ impl Palette {
         pressed: Color(0x0000000A),
         divider: Color(0x0000001F),
         other_monitor: Color(0x00000040),
+        warning: Color(0x9D5D00FF),
+        shield: Color(0x8CCBF2FF),
     };
 
     /// Returns the default palette for a Windows color mode

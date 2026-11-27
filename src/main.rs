@@ -19,6 +19,7 @@ mod thumbnails;
 mod tray;
 mod tray_icon;
 mod window_list;
+mod window_state;
 
 use single_instance::SingleInstance;
 use windows::Win32::UI::WindowsAndMessaging::{

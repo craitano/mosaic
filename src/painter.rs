@@ -2,8 +2,9 @@
 
 use windows::core::Result;
 
-use crate::arrange::{Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
+use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
+use crate::monitors::MonitorIcon;
 use crate::palette::Palette;
 use crate::shelves::{self, Rect};
 
@@ -12,11 +13,12 @@ const THUMBNAIL_RADIUS: f32 = 4.0;
 const RING_WIDTH: f32 = 1.0;
 const TILE_RADIUS: f32 = 6.0;
 const SELECTION_WIDTH: f32 = 2.0;
-const CAPTION_TIME_GAP: f32 = 6.0;
+const CAPTION_GAP: f32 = 6.0;
 const TIME_PILL_HEIGHT: f32 = 16.0;
 const TIME_PILL_PADDING: f32 = 6.0;
+const MONITOR_RADIUS: f32 = 1.0;
 
-/// Draws the arrangement, failing if the graphics device was lost and a new canvas is needed
+/// Draws the arrangement, or fails if the graphics device was lost
 pub fn paint(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     canvas.draw(arrangement.dpi, || draw_contents(canvas, arrangement))
 }
@@ -73,7 +75,7 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     Ok(())
 }
 
-/// Draws a label in its style, with a ring around a group's number
+/// Draws a label, with a ring around group numbers
 fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     let (font, color) = match label.style {
         TextStyle::GroupName => (Font::GroupName, palette.text),
@@ -87,20 +89,32 @@ fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     canvas.text(&label.text, font, label.area, color);
 }
 
-/// Draws a window's title, with its last-active time in a pill at the right where there is room
+/// Draws a tile's caption: monitor icon, title and last-active time
 fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> Result<()> {
     let mut title_area = area;
+    // Anything that would leave the title less than half the caption is skipped
+    let mut spare = area.width / 2.0;
+    let mut fits = |width: f32| {
+        let fits = width + CAPTION_GAP <= spare;
+        if fits {
+            spare -= width + CAPTION_GAP;
+        }
+        fits
+    };
     if let Some(time) = &tile.last_active {
         let width = canvas.text_width(time, Font::Badge)? + TIME_PILL_PADDING * 2.0;
-        // A pill that would take more than half the caption is left off
-        if width + CAPTION_TIME_GAP <= area.width / 2.0 {
-            title_area.width -= width + CAPTION_TIME_GAP;
-            let height = TIME_PILL_HEIGHT.min(area.height);
-            let top = area.y + (area.height - height) / 2.0;
-            let pill = Rect::new(area.right() - width, top, width, height);
-            canvas.fill(pill, height / 2.0, palette.thumbnail_backing);
+        if fits(width) {
+            let slot = arrange::take_right(&mut title_area, width, CAPTION_GAP);
+            let pill = centered(slot, TIME_PILL_HEIGHT.min(slot.height));
+            canvas.fill(pill, pill.height / 2.0, palette.thumbnail_backing);
             canvas.text(time, Font::Badge, pill, palette.text);
         }
+    }
+    if let Some(icon) = &tile.monitor
+        && fits(icon.width)
+    {
+        let slot = arrange::take_left(&mut title_area, icon.width, CAPTION_GAP);
+        draw_monitor_icon(canvas, icon, centered(slot, icon.height), palette);
     }
     canvas.text(
         &tile.title,
@@ -109,4 +123,27 @@ fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> 
         palette.secondary_text,
     );
     Ok(())
+}
+
+/// Draws the monitor layout with the window's monitor highlighted
+fn draw_monitor_icon(canvas: &Canvas, icon: &MonitorIcon, area: Rect, palette: Palette) {
+    // Snap to whole pixels so the tiny shapes stay sharp
+    let (left, top) = (area.x.round(), area.y.round());
+    for (index, monitor) in icon.monitors.iter().enumerate() {
+        let color = if index == icon.current {
+            palette.text
+        } else {
+            palette.other_monitor
+        };
+        canvas.fill(monitor.offset(left, top), MONITOR_RADIUS, color);
+    }
+}
+
+/// Returns a slot shrunk to this height and centered vertically
+fn centered(slot: Rect, height: f32) -> Rect {
+    Rect {
+        y: slot.y + (slot.height - height) / 2.0,
+        height,
+        ..slot
+    }
 }

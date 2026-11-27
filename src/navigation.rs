@@ -89,6 +89,7 @@ mod tests {
             title: String::new(),
             last_active: None,
             icon: None,
+            monitor: None,
         }
     }
 

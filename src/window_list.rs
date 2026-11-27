@@ -54,10 +54,7 @@ pub struct App {
 pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
     let windows = windows_by_recency()?;
     let quick_switch = quick_switch(&windows, backward);
-    let by_program = windows.into_iter().map(|window| {
-        let process = process_info(app_process_id(window));
-        ((process.app, process.path), window)
-    });
+    let by_program = windows.into_iter().map(|window| (program(window), window));
     let apps = group_in_order(by_program).into_iter();
     let apps = apps
         .map(|((program, path), windows)| {
@@ -75,6 +72,29 @@ pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
 /// Returns the window a quick switch would go to
 pub fn quick_switch_window(backward: bool) -> Option<HWND> {
     quick_switch(&windows_by_recency().ok()?, backward)
+}
+
+/// Returns the windows of the app in front, most recently used first, or nothing if the window
+/// in front is not one Mosaic would show
+pub fn front_app_windows() -> Vec<HWND> {
+    let windows = windows_by_recency().unwrap_or_default();
+    let in_front = front_window();
+    let front = windows
+        .iter()
+        .find(|&&window| root_owner(window) == in_front);
+    let Some(app) = front.map(|&window| program(window)) else {
+        return Vec::new();
+    };
+    windows
+        .into_iter()
+        .filter(|&window| program(window) == app)
+        .collect()
+}
+
+/// Returns the name and path of the program a window belongs to, which tell apps apart
+fn program(window: HWND) -> (String, Option<String>) {
+    let process = process_info(app_process_id(window));
+    (process.app, process.path)
 }
 
 /// Returns the windows Mosaic would show, most recently used first
@@ -98,15 +118,23 @@ fn quick_switch(windows: &[HWND], backward: bool) -> Option<HWND> {
 /// Returns the most recently used window that is not the one in front, given the windows most
 /// recently used first
 fn last_used(windows: &[HWND]) -> Option<HWND> {
-    // A dialog in front counts as the window that owns it
-    // SAFETY: these calls take only window handles, and stale handles simply fail
-    let root_owner = |window| unsafe { GetAncestor(window, GA_ROOTOWNER) };
-    // SAFETY: this call takes no arguments
-    let in_front = root_owner(unsafe { GetForegroundWindow() });
+    let in_front = front_window();
     windows
         .iter()
         .copied()
         .find(|&window| root_owner(window) != in_front)
+}
+
+/// Returns the window in front, where a dialog counts as the window that owns it
+fn front_window() -> HWND {
+    // SAFETY: this call takes no arguments
+    root_owner(unsafe { GetForegroundWindow() })
+}
+
+/// Returns the window at the top of a window's chain of owners
+fn root_owner(window: HWND) -> HWND {
+    // SAFETY: this call takes only a window handle, and a stale handle simply fails
+    unsafe { GetAncestor(window, GA_ROOTOWNER) }
 }
 
 /// Groups values that share a key, ordering groups and values by first appearance

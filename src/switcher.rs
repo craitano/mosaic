@@ -42,11 +42,13 @@ use crate::thumbnails::Thumbnail;
 use crate::window_list;
 
 const COMMAND_MESSAGE: u32 = WM_APP + 1;
-const COMMANDS: [Command; 4] = [
+const COMMANDS: [Command; 6] = [
     Command::Forward,
     Command::Backward,
     Command::Commit,
     Command::Cancel,
+    Command::NextInApp,
+    Command::PreviousInApp,
 ];
 const OPEN_TIMER: usize = 1;
 // How long Alt+Tab waits before showing the switcher, so that a quick tap switches without it
@@ -68,6 +70,10 @@ pub enum Command {
     Commit,
     /// Close the switcher without switching
     Cancel,
+    /// Bring the next window of the app in front to the front
+    NextInApp,
+    /// Bring the previous window of the app in front to the front
+    PreviousInApp,
 }
 
 // The switcher window's handle, for other threads to post to
@@ -81,6 +87,8 @@ struct State {
     arrangement: Option<Arrangement>,
     // The direction of an Alt+Tab that has not shown the switcher yet
     waiting: Option<bool>,
+    // The windows Alt+` is stepping through, and which of them is in front
+    app_windows: Option<(Vec<HWND>, usize)>,
 }
 
 thread_local! {
@@ -149,10 +157,33 @@ fn obey(window: HWND, command: Command) {
             }
             move_selection(window, VK_TAB, backward);
         }
+        (Command::NextInApp | Command::PreviousInApp, _) if !open => {
+            return switch_within_app(command == Command::PreviousInApp);
+        }
         (Command::Commit, _) if open => switch_to_selected(window),
         (Command::Commit, Some(first)) => quick_switch(first),
         (Command::Cancel, _) if open => hide(window),
-        (Command::Commit | Command::Cancel, _) => {}
+        _ => {}
+    }
+    // Alt has been released, so the next Alt+` starts from the window then in front
+    if matches!(command, Command::Commit | Command::Cancel) {
+        STATE.with_borrow_mut(|state| state.app_windows = None);
+    }
+}
+
+/// Brings the next or previous window of the app in front to the front, stepping through the
+/// app's windows in the order they were last used when the stepping began
+fn switch_within_app(backward: bool) {
+    let target = STATE.with_borrow_mut(|state| {
+        let (windows, front) = state.app_windows.get_or_insert_with(|| {
+            recency::note_foreground();
+            (window_list::front_app_windows(), 0)
+        });
+        *front = navigation::step(windows.len(), *front, backward)?;
+        windows.get(*front).copied()
+    });
+    if let Some(target) = target {
+        activate(target);
     }
 }
 

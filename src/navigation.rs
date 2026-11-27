@@ -35,7 +35,7 @@ pub fn target(tiles: &[Tile], selected: usize, key: VIRTUAL_KEY, shift: bool) ->
 }
 
 /// Returns the tile after the selected one, or before it when going backward, wrapping around
-fn step(count: usize, selected: usize, backward: bool) -> Option<usize> {
+pub fn step(count: usize, selected: usize, backward: bool) -> Option<usize> {
     let step = if backward { count.checked_sub(1)? } else { 1 };
     (count > 0).then(|| (selected + step) % count)
 }

@@ -1,4 +1,4 @@
-//! Takes over Alt+Tab with a keyboard hook on its own thread
+//! Takes over Alt+Tab and Alt+` with a keyboard hook on its own thread
 //!
 //! Windows silently removes a keyboard hook whose callback is slow, so the callback only decides
 //! what a key means and leaves the work to the switcher's thread
@@ -11,12 +11,13 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE,
-    VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_TAB,
+    KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_ESCAPE, VK_LMENU,
+    VK_MENU, VK_OEM_3, VK_RMENU, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, SetTimer,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER,
+    CallNextHookEx, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
+    MSLLHOOKSTRUCT, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WHEEL_DELTA, WM_KEYDOWN, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::switcher::{self, Command};
@@ -30,8 +31,12 @@ const CHECK_INTERVAL_MS: u32 = 2000;
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
-    // Set from the first Alt+Tab until Alt is released
+    // Set from the first Alt+Tab or Alt+` until Alt is released
     static SWITCHING: Cell<bool> = const { Cell::new(false) };
+    // Installed only while switching, so that it costs nothing the rest of the time
+    static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    // How far the wheel has turned toward its next step
+    static WHEEL_TURN: Cell<i32> = const { Cell::new(0) };
     // When the hook was last called, in the tick count Windows uses for input times
     static LAST_CALL: Cell<u32> = const { Cell::new(0) };
 }
@@ -118,15 +123,11 @@ fn handle(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
     let Some(command) = command(message, key, switching, is_held(VK_SHIFT)) else {
         return false;
     };
-    let opening = matches!(command, Command::Forward | Command::Backward) && !switching;
-    // Ctrl+Alt+Tab stays with Windows
-    if opening && is_held(VK_CONTROL) {
-        return false;
-    }
-    if opening {
+    if !switching {
         send_mask_key();
     }
     SWITCHING.set(!matches!(command, Command::Commit | Command::Cancel));
+    watch_wheel(SWITCHING.get());
     switcher::send(command);
     // Alt going up is passed on so that no app is left thinking it is still held
     command != Command::Commit
@@ -139,10 +140,59 @@ fn command(message: u32, key: &KBDLLHOOKSTRUCT, switching: bool, shift: bool) ->
     match VIRTUAL_KEY(key.vkCode as u16) {
         VK_TAB if down && alt && shift => Some(Command::Backward),
         VK_TAB if down && alt => Some(Command::Forward),
+        VK_OEM_3 if down && alt && shift => Some(Command::PreviousInApp),
+        VK_OEM_3 if down && alt => Some(Command::NextInApp),
         VK_ESCAPE if down && alt && switching => Some(Command::Cancel),
         VK_MENU | VK_LMENU | VK_RMENU if !down && switching => Some(Command::Commit),
         _ => None,
     }
+}
+
+/// Starts or stops watching the mouse wheel
+fn watch_wheel(watch: bool) {
+    let hook = match (MOUSE_HOOK.take(), watch) {
+        // SAFETY: the callback is a function, which lives as long as the program
+        (None, true) => unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0) }.ok(),
+        (Some(hook), false) => {
+            // SAFETY: this call takes only a hook handle, and a removed hook simply fails
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+            WHEEL_TURN.set(0);
+            None
+        }
+        (hook, _) => hook,
+    };
+    MOUSE_HOOK.set(hook);
+}
+
+/// Turns the mouse wheel into steps through the switcher while Alt is held
+unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Checking Alt keeps a missed release from leaving the wheel captured
+    if code == HC_ACTION as i32 && wparam.0 as u32 == WM_MOUSEWHEEL && is_held(VK_MENU) {
+        // SAFETY: with this code Windows passes a pointer to a valid MSLLHOOKSTRUCT
+        let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let turned = (mouse.mouseData >> 16) as i16;
+        let (steps, left_over) = wheel_steps(WHEEL_TURN.get(), turned);
+        WHEEL_TURN.set(left_over);
+        for _ in 0..steps.abs() {
+            // Scrolling down moves forward
+            switcher::send(if steps < 0 {
+                Command::Forward
+            } else {
+                Command::Backward
+            });
+        }
+        return LRESULT(1);
+    }
+    // SAFETY: the arguments are passed through unchanged from Windows
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Returns how many whole steps the wheel has made after turning further, and the part of a
+/// step left over, since precise wheels and touchpads turn in fractions of a step
+fn wheel_steps(carried: i32, turned: i16) -> (i32, i32) {
+    let total = carried + i32::from(turned);
+    let step = WHEEL_DELTA as i32;
+    (total / step, total % step)
 }
 
 /// Returns whether a key is held down
@@ -231,6 +281,32 @@ mod tests {
             command(WM_KEYDOWN, &key(VK_ESCAPE, NO_ALT), true, false),
             None
         );
+    }
+
+    #[test]
+    fn backtick_with_alt_held_steps_within_the_app() {
+        let backtick = key(VK_OEM_3, LLKHF_ALTDOWN);
+        assert_eq!(
+            command(WM_SYSKEYDOWN, &backtick, false, false),
+            Some(Command::NextInApp)
+        );
+        assert_eq!(
+            command(WM_SYSKEYDOWN, &backtick, true, true),
+            Some(Command::PreviousInApp)
+        );
+        assert_eq!(
+            command(WM_KEYDOWN, &key(VK_OEM_3, NO_ALT), false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_wheel_steps_once_for_each_full_notch() {
+        assert_eq!(wheel_steps(0, 120), (1, 0));
+        assert_eq!(wheel_steps(0, -240), (-2, 0));
+        assert_eq!(wheel_steps(0, 40), (0, 40));
+        assert_eq!(wheel_steps(80, 40), (1, 0));
+        assert_eq!(wheel_steps(-100, -30), (-1, -10));
     }
 
     #[test]

@@ -17,6 +17,12 @@ const CAPTION_GAP: f32 = 6.0;
 const TIME_PILL_HEIGHT: f32 = 16.0;
 const TIME_PILL_PADDING: f32 = 6.0;
 const MONITOR_RADIUS: f32 = 1.0;
+const MARKER_WIDTH: f32 = 14.0;
+const SHIELD_WIDTH: f32 = 10.0;
+const SHIELD_HEIGHT: f32 = 12.0;
+const BAR_STATE_GAP: f32 = 16.0;
+// A glyph in the Segoe Fluent Icons font
+const WARNING_GLYPH: &str = "\u{E7BA}";
 
 /// Draws the arrangement, or fails if the graphics device was lost
 pub fn paint(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
@@ -65,8 +71,13 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     if let Some(tile) = arrangement.selected_tile() {
         canvas.outline(tile.area, TILE_RADIUS, SELECTION_WIDTH, palette.selection);
     }
-    if let Some(bar) = arrangement.bar() {
+    if let Some(mut bar) = arrangement.bar() {
         canvas.fill(bar.divider, 0.0, palette.divider);
+        if let Some(state) = &bar.state {
+            let width = canvas.text_width(state, Font::GroupName)?;
+            let area = arrange::take_right(&mut bar.title.area, width, BAR_STATE_GAP);
+            canvas.text(state, Font::GroupName, area, palette.secondary_text);
+        }
         write(canvas, &bar.title, palette);
         if let Some(icon) = &bar.icon {
             canvas.icon(&icon.image, icon.area)?;
@@ -89,7 +100,7 @@ fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     canvas.text(&label.text, font, label.area, color);
 }
 
-/// Draws a tile's caption: monitor icon, title and last-active time
+/// Draws a tile's caption: monitor icon, state markers, title and last-active time
 fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> Result<()> {
     let mut title_area = area;
     // Anything that would leave the title less than half the caption is skipped
@@ -115,6 +126,15 @@ fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> 
     {
         let slot = arrange::take_left(&mut title_area, icon.width, CAPTION_GAP);
         draw_monitor_icon(canvas, icon, centered(slot, icon.height), palette);
+    }
+    if tile.state.not_responding && fits(MARKER_WIDTH) {
+        let slot = arrange::take_left(&mut title_area, MARKER_WIDTH, CAPTION_GAP);
+        canvas.text(WARNING_GLYPH, Font::Symbol, slot, palette.warning);
+    }
+    if tile.state.administrator && fits(SHIELD_WIDTH) {
+        let slot = arrange::take_left(&mut title_area, SHIELD_WIDTH, CAPTION_GAP);
+        let area = centered(slot, SHIELD_HEIGHT);
+        canvas.shield(area, palette.shield, palette.secondary_text)?;
     }
     canvas.text(
         &tile.title,

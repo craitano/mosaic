@@ -90,6 +90,7 @@ mod tests {
             last_active: None,
             icon: None,
             monitor: None,
+            state: Default::default(),
         }
     }
 

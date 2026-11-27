@@ -11,6 +11,7 @@ use crate::recency;
 use crate::shelves::{self, Group, Rect};
 use crate::theme::{self, Theme};
 use crate::window_list::{self, App};
+use crate::window_state::WindowState;
 
 const PADDING: f32 = 20.0;
 // The space below the groups, holding the bar that describes the selected window
@@ -35,6 +36,7 @@ pub struct Tile {
     pub last_active: Option<String>,
     pub icon: Option<Rc<AppIcon>>,
     pub monitor: Option<MonitorIcon>,
+    pub state: WindowState,
 }
 
 pub struct Icon {
@@ -59,6 +61,7 @@ pub struct Bar {
     pub divider: Rect,
     pub icon: Option<Icon>,
     pub title: Label,
+    pub state: Option<String>,
 }
 
 pub struct Arrangement {
@@ -152,6 +155,7 @@ impl Arrangement {
                 area: content,
                 style: TextStyle::BarTitle,
             },
+            state: tile.state.description(),
         })
     }
 }
@@ -215,6 +219,7 @@ fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
                     .map(|time| recency::describe(time.elapsed())),
                 icon: app.icon.clone(),
                 monitor: monitors.icon(window),
+                state: WindowState::of(window),
             });
         }
     }

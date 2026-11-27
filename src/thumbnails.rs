@@ -16,7 +16,7 @@ pub struct Thumbnail {
 
 impl Thumbnail {
     /// Shows a live preview of `source` inside `cell` of `destination`, keeping its shape
-    pub fn show(destination: HWND, source: HWND, cell: RECT) -> Result<Self> {
+    pub fn show(destination: HWND, source: HWND, cell: RECT, opacity: u8) -> Result<Self> {
         // SAFETY: both handles are windows, and stale handles simply fail
         let handle = unsafe { DwmRegisterThumbnail(destination, source)? };
         let mut thumbnail = Self { handle, area: cell };
@@ -26,7 +26,7 @@ impl Thumbnail {
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
             rcDestination: thumbnail.area,
-            opacity: u8::MAX,
+            opacity,
             fVisible: true.into(),
             ..Default::default()
         };

@@ -21,6 +21,8 @@ const MARKER_WIDTH: f32 = 14.0;
 const SHIELD_WIDTH: f32 = 10.0;
 const SHIELD_HEIGHT: f32 = 12.0;
 const BAR_STATE_GAP: f32 = 16.0;
+// How much of the wants-attention background stays while its outline is hidden
+const DIMMED_ATTENTION: f32 = 0.4;
 // A glyph in the Segoe Fluent Icons font
 const WARNING_GLYPH: &str = "\u{E7BA}";
 
@@ -60,6 +62,22 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     }
     for (index, tile) in arrangement.tiles.iter().enumerate() {
         let mut thumbnail = shelves::thumbnail_area(tile.area);
+        if tile.state.wants_attention {
+            let strength = arrangement.attention_strength;
+            let background = palette
+                .attention
+                .faded(DIMMED_ATTENTION + (1.0 - DIMMED_ATTENTION) * strength);
+            // The thumbnail is left out so that a see-through one is not tinted
+            canvas.frame(
+                tile.area,
+                TILE_RADIUS,
+                thumbnail,
+                THUMBNAIL_RADIUS,
+                background,
+            )?;
+            let outline = palette.attention_outline.faded(strength);
+            canvas.outline(tile.area, TILE_RADIUS, SELECTION_WIDTH, outline);
+        }
         if arrangement.pressed_tile() == Some(index) {
             thumbnail = thumbnail.scaled(PRESSED_SCALE);
         }

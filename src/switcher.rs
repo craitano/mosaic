@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -32,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Result, w};
 
 use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
+use crate::attention;
 use crate::canvas::Canvas;
 use crate::navigation;
 use crate::painter;
@@ -51,6 +53,8 @@ const COMMANDS: [Command; 6] = [
     Command::PreviousInApp,
 ];
 const OPEN_TIMER: usize = 1;
+const PULSE_TIMER: usize = 2;
+const PULSE_FRAME_MS: u32 = 33;
 // How long Alt+Tab waits before showing the switcher, so that a quick tap switches without it
 const OPEN_DELAY_MS: u32 = 150;
 // How solid a minimized window's thumbnail is, out of 255
@@ -89,6 +93,8 @@ struct State {
     arrangement: Option<Arrangement>,
     // The direction of an Alt+Tab that has not shown the switcher yet
     waiting: Option<bool>,
+    // When the switcher was shown, while a wants-attention outline is blinking
+    pulsing_since: Option<Instant>,
     // The windows Alt+` is stepping through, and which of them is in front
     app_windows: Option<(Vec<HWND>, usize)>,
 }
@@ -134,6 +140,7 @@ pub fn create() -> Result<()> {
     };
     apply_backdrop(window)?;
     WINDOW.store(window.0 as isize, Ordering::Relaxed);
+    attention::start(window);
     Ok(())
 }
 
@@ -265,7 +272,16 @@ fn show(window: HWND, backward: bool) {
         (arrangement.height * scale).ceil() as i32,
     );
     let thumbnails = show_thumbnails(window, &arrangement.tiles, scale);
+    let pulses = arrangement
+        .tiles
+        .iter()
+        .any(|tile| tile.state.wants_attention);
+    if pulses {
+        // SAFETY: this call takes no pointers, and `window` is live
+        unsafe { SetTimer(Some(window), PULSE_TIMER, PULSE_FRAME_MS, None) };
+    }
     STATE.with_borrow_mut(|state| {
+        state.pulsing_since = pulses.then(Instant::now);
         state.thumbnails = thumbnails;
         state.arrangement = Some(arrangement);
     });
@@ -284,6 +300,17 @@ fn show(window: HWND, backward: bool) {
         let _ = InvalidateRect(Some(window), None, true);
     }
     bring_to_front(window);
+}
+
+/// Redraws the switcher with the wants-attention outline at its strength for this moment
+fn pulse(window: HWND) {
+    STATE.with_borrow_mut(|state| {
+        if let (Some(since), Some(arrangement)) = (state.pulsing_since, &mut state.arrangement) {
+            arrangement.attention_strength = attention::pulse_strength(since.elapsed());
+        }
+    });
+    // SAFETY: this call takes only a window handle
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
 }
 
 /// Gives a window the keyboard focus
@@ -471,7 +498,10 @@ fn paint(window: HWND) {
 fn hide(window: HWND) {
     // SAFETY: this call takes only a window handle
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
+    let _ = unsafe { KillTimer(Some(window), PULSE_TIMER) };
     STATE.with_borrow_mut(|state| {
+        state.pulsing_since = None;
         state.thumbnails.clear();
         state.arrangement = None;
     });
@@ -536,6 +566,7 @@ unsafe extern "system" fn window_proc(
                 show(window, backward);
             }
         }
+        WM_TIMER if wparam.0 == PULSE_TIMER => pulse(window),
         // Keys arrive as system keys while Alt is held
         WM_KEYDOWN | WM_SYSKEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
         // Left to Windows, these would open the window menu or beep
@@ -549,6 +580,9 @@ unsafe extern "system" fn window_proc(
         // A switcher left open behind another window would be easy to lose
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),
+        _ if message == attention::report_message() => {
+            attention::note(wparam.0 as u32, HWND(lparam.0 as *mut c_void));
+        }
         // SAFETY: the arguments are passed through unchanged from Windows
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }

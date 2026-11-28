@@ -11,10 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
 };
 
+use crate::attention;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowState {
     pub minimized: bool,
     pub not_responding: bool,
+    pub wants_attention: bool,
     pub administrator: bool,
 }
 
@@ -31,6 +34,7 @@ impl WindowState {
         Self {
             minimized,
             not_responding,
+            wants_attention: attention::wanted_by(window),
             administrator: runs_as_administrator(window),
         }
     }
@@ -39,6 +43,7 @@ impl WindowState {
     pub fn description(self) -> Option<String> {
         let states = [
             (self.not_responding, "Not responding"),
+            (self.wants_attention, "Wants attention"),
             (self.administrator, "Administrator"),
             (self.minimized, "Minimized"),
         ];
@@ -103,7 +108,7 @@ mod tests {
         let state = WindowState {
             minimized: true,
             not_responding: true,
-            administrator: false,
+            ..Default::default()
         };
         let description = state.description();
         assert_eq!(description.as_deref(), Some("Not responding · Minimized"));

@@ -76,6 +76,7 @@ pub struct Arrangement {
     pub selected: usize,
     pub hovered: Option<usize>,
     pub pressed: bool,
+    pub attention_strength: f32,
     bar_area: Rect,
 }
 
@@ -200,6 +201,7 @@ pub fn arrange(
         selected: 0,
         hovered: None,
         pressed: false,
+        attention_strength: 1.0,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }
 }

@@ -3,7 +3,7 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -142,6 +142,33 @@ impl Canvas {
         let shape = rounded(area, radius);
         // SAFETY: the target is live, and the shape outlives the call
         unsafe { self.target.FillRoundedRectangle(&shape, self.brush(color)) };
+    }
+
+    /// Fills a rounded rectangle, leaving a rounded hole in it
+    pub fn frame(
+        &self,
+        area: Rect,
+        radius: f32,
+        hole: Rect,
+        hole_radius: f32,
+        color: Color,
+    ) -> Result<()> {
+        // SAFETY: the factory and target are live, and the shapes outlive their calls
+        unsafe {
+            let outside = self
+                .factory
+                .CreateRoundedRectangleGeometry(&rounded(area, radius))?;
+            let inside = self
+                .factory
+                .CreateRoundedRectangleGeometry(&rounded(hole, hole_radius))?;
+            // Where the two shapes overlap, alternate filling leaves a gap
+            let shape = self.factory.CreateGeometryGroup(
+                D2D1_FILL_MODE_ALTERNATE,
+                &[Some(outside.into()), Some(inside.into())],
+            )?;
+            self.target.FillGeometry(&shape, self.brush(color), None);
+        }
+        Ok(())
     }
 
     /// Draws a rounded outline whose line lies just inside the area's edges

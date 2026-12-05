@@ -8,6 +8,8 @@ const TILE_PADDING: f32 = 6.0;
 const GROUP_PADDING: f32 = 4.0;
 const HEADER_HEIGHT: f32 = 22.0;
 const GROUP_GAP: f32 = 8.0;
+const SECTION_GAP: f32 = 10.0;
+const SECTION_LABEL_HEIGHT: f32 = 24.0;
 const MIN_TILE_WIDTH: u16 = 84;
 const MAX_TILE_WIDTH: u16 = 400;
 const TILE_WIDTH_STEP: usize = 2;
@@ -98,6 +100,8 @@ pub struct Group {
 #[derive(Debug, PartialEq)]
 pub struct Layout {
     pub groups: Vec<Group>,
+    /// Where the label of each section after the first goes
+    pub labels: Vec<Rect>,
     pub width: f32,
     pub height: f32,
     pub tile_width: f32,
@@ -114,29 +118,30 @@ struct Block {
     rows: usize,
 }
 
-/// Places groups with these window counts, using the largest tiles that fit in the space
-pub fn layout(window_counts: &[usize], max_width: f32, max_height: f32) -> Layout {
+/// Places sections of groups with these window counts one under another, using the largest
+/// tiles that fit in the space
+pub fn layout(sections: &[Vec<usize>], max_width: f32, max_height: f32) -> Layout {
     let tile_widths: Vec<f32> = (MIN_TILE_WIDTH..=MAX_TILE_WIDTH)
         .step_by(TILE_WIDTH_STEP)
         .map(f32::from)
         .collect();
     // Assumes smaller tiles fit wherever larger ones do, so a binary search finds the largest
     let fitting = tile_widths.partition_point(|&tile_width| {
-        let blocks = pack(window_counts, grid_columns(tile_width, max_width));
-        size(&blocks, tile_width).1 <= max_height
+        let packing = pack_sections(sections, grid_columns(tile_width, max_width));
+        size(&packing, tile_width).1 <= max_height
     });
     if let Some(largest) = fitting.checked_sub(1) {
         let tile_width = tile_widths[largest];
-        let blocks = best_packing(window_counts, tile_width, max_width, max_height);
-        return place(window_counts, &blocks, tile_width);
+        let packing = best_packing(sections, tile_width, max_width, max_height);
+        return place(sections, &packing, tile_width);
     }
 
     // Too many windows for the space, so the smallest tiles run taller than it
     let tile_width = f32::from(MIN_TILE_WIDTH);
-    let blocks = pack(window_counts, grid_columns(tile_width, max_width));
+    let packing = pack_sections(sections, grid_columns(tile_width, max_width));
     Layout {
         overflows: true,
-        ..place(window_counts, &blocks, tile_width)
+        ..place(sections, &packing, tile_width)
     }
 }
 
@@ -146,16 +151,16 @@ fn grid_columns(tile_width: f32, max_width: f32) -> usize {
     (((max_width + GROUP_GAP) / (cell_width + GROUP_GAP)) as usize).max(1)
 }
 
-/// Packs the groups into the grid width that fits the height and rates best
+/// Packs the sections into the grid width that fits the height and rates best
 fn best_packing(
-    window_counts: &[usize],
+    sections: &[Vec<usize>],
     tile_width: f32,
     max_width: f32,
     max_height: f32,
-) -> Vec<Block> {
+) -> Vec<Vec<Block>> {
     let widest = grid_columns(tile_width, max_width);
-    let packings = (1..=widest).map(|columns| pack(window_counts, columns));
-    let fitting = packings.filter(|blocks| size(blocks, tile_width).1 <= max_height);
+    let packings = (1..=widest).map(|columns| pack_sections(sections, columns));
+    let fitting = packings.filter(|packing| size(packing, tile_width).1 <= max_height);
     fitting
         .min_by(|a, b| rating(a, tile_width).total_cmp(&rating(b, tile_width)))
         .unwrap_or_default()
@@ -163,13 +168,20 @@ fn best_packing(
 
 /// Rates a packing, where lower is better: fewer empty cells and an overall shape closer to
 /// the preferred one
-fn rating(blocks: &[Block], tile_width: f32) -> f32 {
-    let (columns, rows) = extent(blocks);
-    let (width, height) = size(blocks, tile_width);
-    let used: usize = blocks.iter().map(|block| block.columns * block.rows).sum();
+fn rating(packing: &[Vec<Block>], tile_width: f32) -> f32 {
+    let (columns, rows) = grid_extent(packing);
+    let (width, height) = size(packing, tile_width);
+    let blocks = packing.iter().flatten();
+    let used: usize = blocks.map(|block| block.columns * block.rows).sum();
     let empty_share = 1.0 - used as f32 / (columns * rows).max(1) as f32;
     let shape_distance = (width / height / PREFERRED_ASPECT).ln().abs();
     empty_share + SHAPE_WEIGHT * shape_distance
+}
+
+/// Packs each section's groups on its own grid, all this many columns wide
+fn pack_sections(sections: &[Vec<usize>], grid_columns: usize) -> Vec<Vec<Block>> {
+    let sections = sections.iter();
+    sections.map(|counts| pack(counts, grid_columns)).collect()
 }
 
 /// Gives each group, in order, the first free place on a grid this many columns wide, looking
@@ -227,11 +239,27 @@ fn extent(blocks: &[Block]) -> (usize, usize) {
     (columns.max().unwrap_or(0), rows.max().unwrap_or(0))
 }
 
-/// Returns the width and height the blocks take together
-fn size(blocks: &[Block], tile_width: f32) -> (f32, f32) {
-    let (columns, rows) = extent(blocks);
+/// Returns how many columns the widest section reaches, and how many rows the sections reach
+/// together
+fn grid_extent(packing: &[Vec<Block>]) -> (usize, usize) {
+    let extents = packing.iter().map(|blocks| extent(blocks));
+    extents.fold(
+        (0, 0),
+        |(columns, rows), (section_columns, section_rows)| {
+            (columns.max(section_columns), rows + section_rows)
+        },
+    )
+}
+
+/// Returns the width and height the sections take together, with the labels between them
+fn size(packing: &[Vec<Block>], tile_width: f32) -> (f32, f32) {
     let (cell_width, cell_height) = cell_size(tile_width);
-    (span(columns, cell_width), span(rows, cell_height))
+    let (columns, _) = grid_extent(packing);
+    let heights = packing
+        .iter()
+        .map(|blocks| span(extent(blocks).1, cell_height));
+    let labels = packing.len().saturating_sub(1) as f32 * (SECTION_GAP + SECTION_LABEL_HEIGHT);
+    (span(columns, cell_width), heights.sum::<f32>() + labels)
 }
 
 /// Returns the width and height of a grid cell: a group holding one tile
@@ -246,17 +274,48 @@ fn span(cells: usize, size: f32) -> f32 {
     cells as f32 * size + cells.saturating_sub(1) as f32 * GROUP_GAP
 }
 
-/// Turns the groups' places on the grid into rectangles for each group, header and tile
+/// Turns the sections' places into rectangles for each group, header, tile and section label
+fn place(sections: &[Vec<usize>], packing: &[Vec<Block>], tile_width: f32) -> Layout {
+    let (width, height) = size(packing, tile_width);
+    let (_, cell_height) = cell_size(tile_width);
+    let (mut groups, mut labels) = (Vec::new(), Vec::new());
+    let mut top = 0.0;
+    for (index, (counts, blocks)) in sections.iter().zip(packing).enumerate() {
+        if index > 0 {
+            top += SECTION_GAP;
+            labels.push(Rect::new(0.0, top, width, SECTION_LABEL_HEIGHT));
+            top += SECTION_LABEL_HEIGHT;
+        }
+        groups.extend(place_section(counts, blocks, tile_width, top));
+        top += span(extent(blocks).1, cell_height);
+    }
+    Layout {
+        groups,
+        labels,
+        width,
+        height,
+        tile_width,
+        overflows: false,
+    }
+}
+
+/// Turns one section's places on its grid into rectangles for each group, header and tile,
+/// starting `top` below the top of the layout
 ///
 /// Every tile sits on the shared grid, so tiles line up across neighboring groups
-fn place(window_counts: &[usize], blocks: &[Block], tile_width: f32) -> Layout {
+fn place_section(
+    window_counts: &[usize],
+    blocks: &[Block],
+    tile_width: f32,
+    top: f32,
+) -> Vec<Group> {
     let (cell_width, cell_height) = cell_size(tile_width);
     let (column_step, row_step) = (cell_width + GROUP_GAP, cell_height + GROUP_GAP);
     let tile_height = tile_height(tile_width);
     let groups = blocks.iter().zip(window_counts).map(|(block, &count)| {
         let area = Rect::new(
             block.column as f32 * column_step,
-            block.row as f32 * row_step,
+            top + block.row as f32 * row_step,
             span(block.columns, cell_width),
             span(block.rows, cell_height),
         );
@@ -274,14 +333,7 @@ fn place(window_counts: &[usize], blocks: &[Block], tile_width: f32) -> Layout {
             tiles: tiles.collect(),
         }
     });
-    let (width, height) = size(blocks, tile_width);
-    Layout {
-        groups: groups.collect(),
-        width,
-        height,
-        tile_width,
-        overflows: false,
-    }
+    groups.collect()
 }
 
 /// Returns the part of a tile below its caption and inside its padding, where the thumbnail goes
@@ -326,6 +378,11 @@ fn caption_height(tile_width: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lays out groups that are all on one desktop
+    fn layout(window_counts: &[usize], max_width: f32, max_height: f32) -> Layout {
+        super::layout(&[window_counts.to_vec()], max_width, max_height)
+    }
 
     // Work areas from the mock-ups, in device-independent pixels
     const MONITORS: [(&str, f32, f32); 6] = [
@@ -520,6 +577,33 @@ mod tests {
                 .groups
                 .iter()
                 .all(|group| group.area.right() <= 600.0)
+        );
+    }
+
+    #[test]
+    fn sections_stack_with_a_label_above_each_after_the_first() {
+        let sections = [vec![2, 1], vec![1], vec![3]];
+        let layout = super::layout(&sections, 1200.0, 900.0);
+        assert_eq!(layout.groups.len(), 4);
+        assert_eq!(layout.labels.len(), 2);
+        let first_bottom = layout.groups[..2].iter().map(|group| group.area.bottom());
+        let first_bottom = first_bottom.fold(0.0, f32::max);
+        assert!(layout.labels[0].y >= first_bottom);
+        assert!(layout.groups[2].area.y >= layout.labels[0].bottom());
+        assert!(layout.labels[1].y >= layout.groups[2].area.bottom());
+        assert!(layout.groups[3].area.y >= layout.labels[1].bottom());
+        assert!(layout.groups[3].area.bottom() <= layout.height);
+        assert!(layout.height <= 900.0);
+    }
+
+    #[test]
+    fn sections_share_one_tile_size() {
+        let layout = super::layout(&[vec![1], vec![6, 2]], 1200.0, 700.0);
+        let widths = layout.groups.iter().flat_map(|group| &group.tiles);
+        assert!(
+            widths
+                .into_iter()
+                .all(|tile| tile.width == layout.tile_width)
         );
     }
 }

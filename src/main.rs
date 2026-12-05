@@ -8,6 +8,7 @@ mod attention;
 mod audio;
 mod canvas;
 mod closing;
+mod desktops;
 mod keyboard_hook;
 mod monitors;
 mod navigation;

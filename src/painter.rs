@@ -28,6 +28,7 @@ const MARKER_WIDTH: f32 = 14.0;
 const SHIELD_WIDTH: f32 = 10.0;
 const SHIELD_HEIGHT: f32 = 12.0;
 const BAR_STATE_GAP: f32 = 16.0;
+const SECTION_LINE_GAP: f32 = 10.0;
 // How much of the wants-attention background stays while its outline is hidden
 const DIMMED_ATTENTION: f32 = 0.4;
 // A glyph in the Segoe Fluent Icons font
@@ -160,7 +161,7 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
         canvas.fill(group, GROUP_RADIUS, palette.group_background);
     }
     for label in &arrangement.labels {
-        write(canvas, label, palette);
+        write(canvas, label, palette)?;
     }
     for icon in &arrangement.icons {
         canvas.icon(&icon.image, icon.area)?;
@@ -221,7 +222,7 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
             let area = arrange::take_right(&mut bar.title.area, width, BAR_STATE_GAP);
             canvas.text(state, Font::GroupName, area, palette.secondary_text);
         }
-        write(canvas, &bar.title, palette);
+        write(canvas, &bar.title, palette)?;
         if let Some(icon) = &bar.icon {
             canvas.icon(&icon.image, icon.area)?;
         }
@@ -229,9 +230,16 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     Ok(())
 }
 
-/// Draws a label, with a ring around group numbers
-fn write(canvas: &Canvas, label: &Label, palette: Palette) {
+/// Draws a label, with a ring around group numbers and a line running on from section names
+fn write(canvas: &Canvas, label: &Label, palette: Palette) -> Result<()> {
     let (font, color) = match label.style {
+        TextStyle::Section => {
+            let mut line = label.area;
+            let width = canvas.text_width(&label.text, Font::GroupName)?;
+            arrange::take_left(&mut line, width, SECTION_LINE_GAP);
+            canvas.fill(centered(line, 1.0), 0.0, palette.divider);
+            (Font::GroupName, palette.secondary_text)
+        }
         TextStyle::GroupName => (Font::GroupName, palette.text),
         TextStyle::BarTitle => (Font::BarTitle, palette.text),
         TextStyle::GroupNumber => {
@@ -241,6 +249,7 @@ fn write(canvas: &Canvas, label: &Label, palette: Palette) {
         }
     };
     canvas.text(&label.text, font, label.area, color);
+    Ok(())
 }
 
 /// Draws a tile's caption: its title, then its last-active time where there is room

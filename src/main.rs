@@ -14,6 +14,7 @@ mod navigation;
 mod overlay;
 mod painter;
 mod palette;
+mod peek;
 mod recency;
 mod shelves;
 mod single_instance;

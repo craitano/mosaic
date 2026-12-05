@@ -17,22 +17,37 @@ pub struct Thumbnail {
 impl Thumbnail {
     /// Shows a live preview of `source` inside `cell` of `destination`, keeping its shape
     pub fn show(destination: HWND, source: HWND, cell: RECT, opacity: u8) -> Result<Self> {
+        let mut thumbnail = Self::attach(destination, source)?;
+        thumbnail.place(fit(thumbnail.source_size(), cell), opacity)?;
+        Ok(thumbnail)
+    }
+
+    /// Readies a live preview of `source` in `destination`, unseen until it is placed
+    pub fn attach(destination: HWND, source: HWND) -> Result<Self> {
         // SAFETY: both handles are windows, and stale handles simply fail
         let handle = unsafe { DwmRegisterThumbnail(destination, source)? };
-        let mut thumbnail = Self { handle, area: cell };
+        let area = RECT::default();
+        Ok(Self { handle, area })
+    }
+
+    /// Returns the size of the window being previewed, or an empty size if it cannot be read
+    pub fn source_size(&self) -> SIZE {
         // SAFETY: the thumbnail stays registered until it is dropped
-        let size = unsafe { DwmQueryThumbnailSourceSize(handle)? };
-        thumbnail.area = fit(size, cell);
+        unsafe { DwmQueryThumbnailSourceSize(self.handle) }.unwrap_or_default()
+    }
+
+    /// Shows the preview stretched over an area of its window
+    pub fn place(&mut self, area: RECT, opacity: u8) -> Result<()> {
+        self.area = area;
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: thumbnail.area,
+            rcDestination: area,
             opacity,
             fVisible: true.into(),
             ..Default::default()
         };
         // SAFETY: `properties` outlives the call, and the thumbnail is registered
-        unsafe { DwmUpdateThumbnailProperties(handle, &properties)? };
-        Ok(thumbnail)
+        unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) }
     }
 
     /// Shows the preview at a fraction of its size, around the same center

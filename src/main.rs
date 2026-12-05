@@ -5,6 +5,7 @@
 mod app_info;
 mod arrange;
 mod attention;
+mod audio;
 mod canvas;
 mod keyboard_hook;
 mod monitors;

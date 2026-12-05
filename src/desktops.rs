@@ -64,17 +64,34 @@ impl Desktops {
 
     /// Returns the desktop a window is on, or nothing if that is the current one
     pub fn other_desktop_of(&self, window: HWND) -> Option<Desktop> {
-        if !self.is_elsewhere(window) {
-            return None;
-        }
-        // SAFETY: the manager is a live COM object, and stale handles simply fail
-        let id = unsafe { self.manager.GetWindowDesktopId(window) }.ok()?;
+        let id = self.other_desktop_id(window)?;
         let position = self.order.iter().position(|&other| other == id);
         Some(Desktop {
             id: id.to_u128(),
             position,
             name: stored_name(id).unwrap_or_else(|| generic_name(position)),
         })
+    }
+
+    /// Returns which of `windows` are on the same desktop as `window`, in the order given, or
+    /// nothing if that is the current desktop
+    pub fn sharing_other_desktop(&self, window: HWND, windows: &[HWND]) -> Option<Vec<HWND>> {
+        let desktop = self.other_desktop_id(window)?;
+        let sharing = windows
+            .iter()
+            .copied()
+            .filter(|&other| self.other_desktop_id(other) == Some(desktop));
+        Some(sharing.collect())
+    }
+
+    /// Returns the identifier of the desktop a window is on, or nothing if that is the current
+    /// one
+    fn other_desktop_id(&self, window: HWND) -> Option<GUID> {
+        if !self.is_elsewhere(window) {
+            return None;
+        }
+        // SAFETY: the manager is a live COM object, and stale handles simply fail
+        unsafe { self.manager.GetWindowDesktopId(window) }.ok()
     }
 }
 

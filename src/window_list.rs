@@ -174,7 +174,7 @@ fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> V
 }
 
 /// Returns every top-level window, frontmost first
-fn top_level_windows() -> Result<Vec<HWND>> {
+pub fn top_level_windows() -> Result<Vec<HWND>> {
     let mut windows = Vec::new();
     // SAFETY: `windows` outlives the call, and the callback only uses it during the call
     unsafe {

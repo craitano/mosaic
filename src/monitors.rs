@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect,
-    MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, WINDOWPLACEMENT};
 use windows::core::BOOL;
@@ -47,6 +47,20 @@ impl Monitors {
             width,
             height,
         }
+    }
+
+    /// Returns the part of each monitor that windows can use, which leaves out the taskbar
+    pub fn work_areas(&self) -> Vec<RECT> {
+        let areas = self.handles.iter().filter_map(|&monitor| {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` outlives the call, and `cbSize` is set
+            let read = unsafe { GetMonitorInfoW(monitor, &mut info) };
+            read.as_bool().then_some(info.rcWork)
+        });
+        areas.collect()
     }
 
     /// Returns the icon for a window's monitor, or nothing if there is only one monitor

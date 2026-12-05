@@ -2,10 +2,10 @@
 
 use windows::core::Result;
 
-use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, SPEAKER_GLYPH, TextStyle, Tile};
+use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
 use crate::monitors::MonitorIcon;
-use crate::palette::Palette;
+use crate::palette::{Color, Palette};
 use crate::shelves::{self, Rect};
 
 const GROUP_RADIUS: f32 = 8.0;
@@ -17,6 +17,13 @@ const CAPTION_GAP: f32 = 6.0;
 const TIME_PILL_HEIGHT: f32 = 16.0;
 const TIME_PILL_PADDING: f32 = 6.0;
 const MONITOR_RADIUS: f32 = 1.0;
+const BADGE_MARGIN: f32 = 6.0;
+const BADGE_PADDING: f32 = 5.0;
+const BADGE_HEIGHT: f32 = 24.0;
+const BADGE_GAP: f32 = 6.0;
+const BADGE_RADIUS: f32 = 4.0;
+// Dark in both color modes, since it sits on a screenshot of any color
+const BADGE_BACKING: Color = Color(0x000000B8);
 const MARKER_WIDTH: f32 = 14.0;
 const SHIELD_WIDTH: f32 = 10.0;
 const SHIELD_HEIGHT: f32 = 12.0;
@@ -25,10 +32,89 @@ const BAR_STATE_GAP: f32 = 16.0;
 const DIMMED_ATTENTION: f32 = 0.4;
 // A glyph in the Segoe Fluent Icons font
 const WARNING_GLYPH: &str = "\u{E7BA}";
+// A glyph in the Segoe UI Symbol font
+const SPEAKER_GLYPH: &str = "\u{1F50A}";
 
 /// Draws the arrangement, or fails if the graphics device was lost
 pub fn paint(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     canvas.draw(arrangement.dpi, || draw_contents(canvas, arrangement))
+}
+
+/// Draws what sits on top of the thumbnails, or fails if the graphics device was lost
+pub fn paint_overlay(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
+    canvas.draw(arrangement.dpi, || {
+        for tile in &arrangement.tiles {
+            let thumbnail = shelves::thumbnail_area(tile.area);
+            // Badges that would cover much of a small thumbnail are left out
+            if thumbnail.height < BADGE_HEIGHT * 2.0 {
+                continue;
+            }
+            draw_state_badge(canvas, tile, thumbnail)?;
+            if let Some(icon) = &tile.monitor {
+                draw_monitor_badge(canvas, icon, thumbnail);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Draws the window's states on a dark badge in the thumbnail's bottom left corner
+fn draw_state_badge(canvas: &Canvas, tile: &Tile, thumbnail: Rect) -> Result<()> {
+    let state = tile.state;
+    let mut width = BADGE_PADDING * 2.0 - BADGE_GAP;
+    if state.not_responding {
+        width += MARKER_WIDTH + BADGE_GAP;
+    }
+    if state.administrator {
+        width += SHIELD_WIDTH + BADGE_GAP;
+    }
+    let is_empty = !state.not_responding && !state.administrator;
+    if is_empty || width > thumbnail.width / 2.0 {
+        return Ok(());
+    }
+    let badge = Rect::new(
+        thumbnail.x + BADGE_MARGIN,
+        thumbnail.bottom() - BADGE_MARGIN - BADGE_HEIGHT,
+        width,
+        BADGE_HEIGHT,
+    );
+    canvas.fill(badge, BADGE_RADIUS, BADGE_BACKING);
+    let palette = Palette::DARK;
+    let mut content = Rect {
+        x: badge.x + BADGE_PADDING,
+        ..badge
+    };
+    if state.not_responding {
+        let slot = arrange::take_left(&mut content, MARKER_WIDTH, BADGE_GAP);
+        canvas.text(WARNING_GLYPH, Font::Symbol, slot, palette.warning);
+    }
+    if state.administrator {
+        let slot = arrange::take_left(&mut content, SHIELD_WIDTH, BADGE_GAP);
+        let area = centered(slot, SHIELD_HEIGHT);
+        canvas.shield(area, palette.shield, palette.secondary_text)?;
+    }
+    Ok(())
+}
+
+/// Draws the monitor icon on a dark badge in the thumbnail's bottom right corner
+fn draw_monitor_badge(canvas: &Canvas, icon: &MonitorIcon, thumbnail: Rect) {
+    let width = icon.width + BADGE_PADDING * 2.0;
+    if width > thumbnail.width / 2.0 {
+        return;
+    }
+    let badge = Rect::new(
+        thumbnail.right() - BADGE_MARGIN - width,
+        thumbnail.bottom() - BADGE_MARGIN - BADGE_HEIGHT,
+        width,
+        BADGE_HEIGHT,
+    );
+    canvas.fill(badge, BADGE_RADIUS, BADGE_BACKING);
+    let slot = Rect {
+        x: badge.x + BADGE_PADDING,
+        width: icon.width,
+        ..badge
+    };
+    draw_monitor_icon(canvas, icon, centered(slot, icon.height), Palette::DARK);
 }
 
 /// Draws everything in an arrangement, back to front
@@ -42,6 +128,9 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     }
     for icon in &arrangement.icons {
         canvas.icon(&icon.image, icon.area)?;
+    }
+    for &speaker in &arrangement.speakers {
+        canvas.text(SPEAKER_GLYPH, Font::SolidSymbol, speaker, palette.sound);
     }
     let hovered = arrangement
         .hovered
@@ -108,7 +197,6 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
 fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     let (font, color) = match label.style {
         TextStyle::GroupName => (Font::GroupName, palette.text),
-        TextStyle::Symbol => (Font::Symbol, palette.secondary_text),
         TextStyle::BarTitle => (Font::BarTitle, palette.text),
         TextStyle::GroupNumber => {
             let radius = label.area.width / 2.0;
@@ -119,45 +207,18 @@ fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     canvas.text(&label.text, font, label.area, color);
 }
 
-/// Draws a tile's caption: monitor icon, state markers, title and last-active time
+/// Draws a tile's caption: its title, then its last-active time where there is room
 fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> Result<()> {
     let mut title_area = area;
-    // Anything that would leave the title less than half the caption is skipped
-    let mut spare = area.width / 2.0;
-    let mut fits = |width: f32| {
-        let fits = width + CAPTION_GAP <= spare;
-        if fits {
-            spare -= width + CAPTION_GAP;
-        }
-        fits
-    };
     if let Some(time) = &tile.last_active {
         let width = canvas.text_width(time, Font::Badge)? + TIME_PILL_PADDING * 2.0;
-        if fits(width) {
+        // The title keeps at least half the caption
+        if width + CAPTION_GAP <= area.width / 2.0 {
             let slot = arrange::take_right(&mut title_area, width, CAPTION_GAP);
             let pill = centered(slot, TIME_PILL_HEIGHT.min(slot.height));
             canvas.fill(pill, pill.height / 2.0, palette.thumbnail_backing);
             canvas.text(time, Font::Badge, pill, palette.text);
         }
-    }
-    if let Some(icon) = &tile.monitor
-        && fits(icon.width)
-    {
-        let slot = arrange::take_left(&mut title_area, icon.width, CAPTION_GAP);
-        draw_monitor_icon(canvas, icon, centered(slot, icon.height), palette);
-    }
-    if tile.state.not_responding && fits(MARKER_WIDTH) {
-        let slot = arrange::take_left(&mut title_area, MARKER_WIDTH, CAPTION_GAP);
-        canvas.text(WARNING_GLYPH, Font::Symbol, slot, palette.warning);
-    }
-    if tile.state.playing_audio && fits(MARKER_WIDTH) {
-        let slot = arrange::take_left(&mut title_area, MARKER_WIDTH, CAPTION_GAP);
-        canvas.text(SPEAKER_GLYPH, Font::Symbol, slot, palette.secondary_text);
-    }
-    if tile.state.administrator && fits(SHIELD_WIDTH) {
-        let slot = arrange::take_left(&mut title_area, SHIELD_WIDTH, CAPTION_GAP);
-        let area = centered(slot, SHIELD_HEIGHT);
-        canvas.shield(area, palette.shield, palette.secondary_text)?;
     }
     canvas.text(
         &tile.title,

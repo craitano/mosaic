@@ -1,15 +1,17 @@
 //! A Direct2D drawing surface for the switcher window
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -20,6 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
@@ -28,7 +31,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::app_info::AppIcon;
@@ -38,7 +41,21 @@ use crate::shelves::Rect;
 const MAX_COLOR_PART: f32 = 255.0;
 const TEXT: PCWSTR = w!("Segoe UI Variable Text");
 const SYMBOLS: PCWSTR = w!("Segoe Fluent Icons");
+// Has solid shapes that the icon font only has as outlines
+const SOLID_SYMBOLS: PCWSTR = w!("Segoe UI Symbol");
 const TRANSPARENT: Color = Color(0x00000000);
+// Undrawn areas stay see-through, for the backdrop or for whatever is underneath
+const SEE_THROUGH: D2D1_RENDER_TARGET_PROPERTIES = D2D1_RENDER_TARGET_PROPERTIES {
+    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    pixelFormat: D2D1_PIXEL_FORMAT {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    },
+    dpiX: 0.0,
+    dpiY: 0.0,
+    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+};
 const GROUP_NAME_SIZE: f32 = 12.0;
 const CAPTION_SIZE: f32 = 11.0;
 const BADGE_SIZE: f32 = 10.0;
@@ -52,44 +69,82 @@ pub enum Font {
     Badge,
     BarTitle,
     Symbol,
+    SolidSymbol,
+}
+
+/// What a canvas draws on
+enum Surface {
+    Window(ID2D1HwndRenderTarget),
+    Bitmap(ID2D1DCRenderTarget),
 }
 
 pub struct Canvas {
     factory: ID2D1Factory,
-    target: ID2D1HwndRenderTarget,
+    surface: Surface,
+    // The surface, as the type the drawing calls are made on
+    target: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     text_factory: IDWriteFactory,
     images: IWICImagingFactory,
     // One format for each `Font`, in the order they are declared
-    formats: [IDWriteTextFormat; 5],
+    formats: [IDWriteTextFormat; 6],
 }
 
 impl Canvas {
     /// Creates a canvas for `window` that leaves undrawn areas see-through for the backdrop
     pub fn new(window: HWND) -> Result<Self> {
-        let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            ..Default::default()
-        };
         let window_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd: window,
             ..Default::default()
         };
-        // SAFETY: the property structs and the color outlive their calls, `window` is live, and
-        // COM is initialized on this thread before the image factory is created
-        let (factory, target, brush, text_factory, images) = unsafe {
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let target = factory.CreateHwndRenderTarget(&properties, &window_properties)?;
+        // SAFETY: the property structs outlive the call, and `window` is live
+        unsafe {
+            let factory = new_factory()?;
+            let target = factory.CreateHwndRenderTarget(&SEE_THROUGH, &window_properties)?;
+            Self::on(factory, Surface::Window(target))
+        }
+    }
+
+    /// Creates a canvas that draws on see-through bitmaps, one `bind` at a time
+    pub fn for_bitmap() -> Result<Self> {
+        // SAFETY: the property struct outlives the call
+        unsafe {
+            let factory = new_factory()?;
+            let target = factory.CreateDCRenderTarget(&SEE_THROUGH)?;
+            Self::on(factory, Surface::Bitmap(target))
+        }
+    }
+
+    /// Points a bitmap canvas at the bitmap selected into a drawing context
+    pub fn bind(&self, context: HDC, size: SIZE) -> Result<()> {
+        let Surface::Bitmap(target) = &self.surface else {
+            return Ok(());
+        };
+        let area = RECT {
+            right: size.cx,
+            bottom: size.cy,
+            ..Default::default()
+        };
+        // SAFETY: `area` outlives the call, and the caller keeps the context alive while drawing
+        unsafe { target.BindDC(context, &area) }
+    }
+
+    /// Creates a canvas that draws on a surface
+    fn on(factory: ID2D1Factory, surface: Surface) -> Result<Self> {
+        let target: ID2D1RenderTarget = match &surface {
+            Surface::Window(target) => target.cast()?,
+            Surface::Bitmap(target) => target.cast()?,
+        };
+        // SAFETY: the color outlives its call, and COM is initialized on this thread before the
+        // image factory is created
+        let (brush, text_factory, images) = unsafe {
             // Colored subpixel smoothing leaves fringes on a see-through window
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&direct2d_color(TRANSPARENT), None)?;
             let text_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
             let images = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            (factory, target, brush, text_factory, images)
+            (brush, text_factory, images)
         };
 
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
@@ -104,15 +159,18 @@ impl Canvas {
             text_format(&text_factory, TEXT, normal, BADGE_SIZE)?,
             text_format(&text_factory, TEXT, normal, BAR_TITLE_SIZE)?,
             text_format(&text_factory, SYMBOLS, normal, SYMBOL_SIZE)?,
+            text_format(&text_factory, SOLID_SYMBOLS, normal, SYMBOL_SIZE)?,
         ];
         // SAFETY: the formats are live, and these calls take no pointers
         unsafe {
             formats[Font::Badge as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             formats[Font::Symbol as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            formats[Font::SolidSymbol as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             formats[Font::BarTitle as usize].SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         }
         Ok(Self {
             factory,
+            surface,
             target,
             brush,
             text_factory,
@@ -124,7 +182,9 @@ impl Canvas {
     /// Clears the surface and lets `contents` draw on it, failing if the graphics device was
     /// lost and a new canvas is needed
     pub fn draw(&self, dpi: f32, contents: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.match_window_size()?;
+        if let Surface::Window(target) = &self.surface {
+            match_window_size(target)?;
+        }
         // SAFETY: the target is live, and the color outlives the call
         unsafe {
             self.target.SetDpi(dpi, dpi);
@@ -284,23 +344,29 @@ impl Canvas {
     fn format(&self, font: Font) -> &IDWriteTextFormat {
         &self.formats[font as usize]
     }
+}
 
-    /// Resizes the drawing surface when the window's size has changed
-    fn match_window_size(&self) -> Result<()> {
-        let mut client = RECT::default();
-        // SAFETY: `client` and `size` outlive their calls, and the target is live
-        unsafe {
-            GetClientRect(self.target.GetHwnd(), &mut client)?;
-            let size = D2D_SIZE_U {
-                width: client.right as u32,
-                height: client.bottom as u32,
-            };
-            if self.target.GetPixelSize() != size {
-                self.target.Resize(&size)?;
-            }
+/// Resizes a window's drawing surface to match the window
+fn match_window_size(target: &ID2D1HwndRenderTarget) -> Result<()> {
+    let mut client = RECT::default();
+    // SAFETY: `client` and `size` outlive their calls, and the target is live
+    unsafe {
+        GetClientRect(target.GetHwnd(), &mut client)?;
+        let size = D2D_SIZE_U {
+            width: client.right as u32,
+            height: client.bottom as u32,
+        };
+        if target.GetPixelSize() != size {
+            target.Resize(&size)?;
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// Creates the factory that makes Direct2D surfaces and shapes
+fn new_factory() -> Result<ID2D1Factory> {
+    // SAFETY: this call takes no pointers
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
 }
 
 /// Creates a format for one line of text that ends with an ellipsis when it is too long

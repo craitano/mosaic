@@ -36,6 +36,7 @@ use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
 use crate::attention;
 use crate::canvas::Canvas;
 use crate::navigation;
+use crate::overlay::Overlay;
 use crate::painter;
 use crate::recency;
 use crate::shelves::{self, Rect};
@@ -90,6 +91,8 @@ struct State {
     // One for each tile, missing where Windows could not show the window
     thumbnails: Vec<Option<Thumbnail>>,
     canvas: Option<Canvas>,
+    // Draws on top of the thumbnails, which cover anything the switcher window draws
+    overlay: Option<Overlay>,
     arrangement: Option<Arrangement>,
     // The direction of an Alt+Tab that has not shown the switcher yet
     waiting: Option<bool>,
@@ -140,6 +143,8 @@ pub fn create() -> Result<()> {
     };
     apply_backdrop(window)?;
     WINDOW.store(window.0 as isize, Ordering::Relaxed);
+    // Without the overlay the switcher still works, so a failure is ignored
+    STATE.with_borrow_mut(|state| state.overlay = Overlay::create(window).ok());
     attention::start(window);
     Ok(())
 }
@@ -299,6 +304,11 @@ fn show(window: HWND, backward: bool) {
         // The window keeps its last drawing when its size is unchanged
         let _ = InvalidateRect(Some(window), None, true);
     }
+    STATE.with_borrow_mut(|state| {
+        if let (Some(overlay), Some(arrangement)) = (&mut state.overlay, &state.arrangement) {
+            overlay.show(area, |canvas| painter::paint_overlay(canvas, arrangement));
+        }
+    });
     bring_to_front(window);
 }
 
@@ -501,6 +511,9 @@ fn hide(window: HWND) {
     // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
     let _ = unsafe { KillTimer(Some(window), PULSE_TIMER) };
     STATE.with_borrow_mut(|state| {
+        if let Some(overlay) = &state.overlay {
+            overlay.hide();
+        }
         state.pulsing_since = None;
         state.thumbnails.clear();
         state.arrangement = None;

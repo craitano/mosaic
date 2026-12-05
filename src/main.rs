@@ -10,6 +10,7 @@ mod canvas;
 mod keyboard_hook;
 mod monitors;
 mod navigation;
+mod overlay;
 mod painter;
 mod palette;
 mod recency;

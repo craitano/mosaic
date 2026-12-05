@@ -22,6 +22,8 @@ use crate::canvas::Canvas;
 pub struct Overlay {
     window: HWND,
     canvas: Option<Canvas>,
+    // The part of the screen it was last shown over
+    area: RECT,
 }
 
 impl Overlay {
@@ -60,16 +62,23 @@ impl Overlay {
         Ok(Self {
             window,
             canvas: None,
+            area: RECT::default(),
         })
     }
 
     /// Shows the overlay over an area of the screen, with whatever `paint` draws on it
     pub fn show(&mut self, area: RECT, paint: impl FnOnce(&Canvas) -> Result<()>) {
+        self.area = area;
         if self.draw(area, paint).is_err() {
             // Dropping the canvas makes the next attempt start with a fresh one
             self.canvas = None;
             self.hide();
         }
+    }
+
+    /// Draws the overlay again where it was last shown
+    pub fn redraw(&mut self, paint: impl FnOnce(&Canvas) -> Result<()>) {
+        self.show(self.area, paint);
     }
 
     /// Hides the overlay

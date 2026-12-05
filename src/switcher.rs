@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, ValidateRect,
+    MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -35,6 +35,7 @@ use windows::core::{BOOL, Result, w};
 use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
 use crate::attention;
 use crate::canvas::Canvas;
+use crate::closing;
 use crate::navigation;
 use crate::overlay::Overlay;
 use crate::painter;
@@ -42,7 +43,7 @@ use crate::recency;
 use crate::shelves::{self, Rect};
 use crate::theme::Theme;
 use crate::thumbnails::Thumbnail;
-use crate::window_list;
+use crate::window_list::{self, App};
 
 const COMMAND_MESSAGE: u32 = WM_APP + 1;
 const COMMANDS: [Command; 6] = [
@@ -56,6 +57,10 @@ const COMMANDS: [Command; 6] = [
 const OPEN_TIMER: usize = 1;
 const PULSE_TIMER: usize = 2;
 const PULSE_FRAME_MS: u32 = 33;
+const REFLOW_TIMER: usize = 3;
+const REFLOW_CHECK_MS: u32 = 50;
+// How long the switcher watches a window it asked to close, which may ask to save first
+const LONGEST_CLOSE: Duration = Duration::from_secs(5);
 // How long Alt+Tab waits before showing the switcher, so that a quick tap switches without it
 const OPEN_DELAY_MS: u32 = 150;
 // How solid a minimized window's thumbnail is, out of 255
@@ -98,6 +103,11 @@ struct State {
     waiting: Option<bool>,
     // When the switcher was shown, while a wants-attention outline is blinking
     pulsing_since: Option<Instant>,
+    // The usable area and DPI of the monitor the switcher is shown on
+    monitor: Option<(RECT, f32)>,
+    // Windows asked to close that are still open, and when to stop watching them
+    closing: Vec<HWND>,
+    closing_until: Option<Instant>,
     // The windows Alt+` is stepping through, and which of them is in front
     app_windows: Option<(Vec<HWND>, usize)>,
 }
@@ -256,21 +266,59 @@ fn set_window_attribute<T>(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: &
 /// Shows the window centered on the monitor the mouse pointer is on, with the window a quick
 /// switch would go to selected
 fn show(window: HWND, backward: bool) {
-    let Some((work_area, dpi)) = pointer_monitor() else {
+    let Some(monitor) = pointer_monitor() else {
         return;
     };
     recency::note_foreground();
+    let (apps, quick_switch) = window_list::windows_by_app(backward).unwrap_or_default();
+    STATE.with_borrow_mut(|state| state.monitor = Some(monitor));
+    lay_out(window, monitor, &apps, |arrangement| {
+        if let Some(window) = quick_switch {
+            arrangement.select_window(window);
+        }
+    });
+    bring_to_front(window);
+}
+
+/// Lays the open windows out again after some have closed, keeping the selection on its window,
+/// or on the one that took its place if it closed
+fn reflow(window: HWND) {
+    let shown = STATE.with_borrow(|state| {
+        let arrangement = state.arrangement.as_ref()?;
+        let selected = arrangement.selected_tile()?.window;
+        Some((state.monitor?, selected, arrangement.selected))
+    });
+    let Some((monitor, selected, index)) = shown else {
+        return;
+    };
+    let (apps, _) = window_list::windows_by_app(false).unwrap_or_default();
+    if apps.is_empty() {
+        return hide(window);
+    }
+    lay_out(window, monitor, &apps, |arrangement| {
+        arrangement.select(index.min(arrangement.tiles.len().saturating_sub(1)));
+        arrangement.select_window(selected);
+    });
+    // The pointer has not moved, but another tile may now be under it
+    set_pointed(window, pointer_in_window(window), false);
+}
+
+/// Arranges the apps' windows for a monitor, given as its usable area and DPI, then sizes the
+/// switcher to fit and shows it with their thumbnails
+fn lay_out(
+    window: HWND,
+    (work_area, dpi): (RECT, f32),
+    apps: &[App],
+    select: impl FnOnce(&mut Arrangement),
+) {
     let theme = Theme::apps();
     let dark_mode = BOOL::from(theme == Theme::Dark);
     let _ = set_window_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode);
 
     let scale = dpi / DEFAULT_DPI;
-    let (apps, quick_switch) = window_list::windows_by_app(backward).unwrap_or_default();
     let (max_width, max_height) = available_space(work_area, scale);
-    let mut arrangement = arrange::arrange(&apps, max_width, max_height, theme, dpi);
-    if let Some(window) = quick_switch {
-        arrangement.select_window(window);
-    }
+    let mut arrangement = arrange::arrange(apps, max_width, max_height, theme, dpi);
+    select(&mut arrangement);
     let area = centered_rect(
         work_area,
         (arrangement.width * scale).ceil() as i32,
@@ -281,12 +329,17 @@ fn show(window: HWND, backward: bool) {
         .tiles
         .iter()
         .any(|tile| tile.state.wants_attention);
-    if pulses {
-        // SAFETY: this call takes no pointers, and `window` is live
-        unsafe { SetTimer(Some(window), PULSE_TIMER, PULSE_FRAME_MS, None) };
+    // SAFETY: these calls take no pointers, and `window` is live
+    unsafe {
+        if pulses {
+            SetTimer(Some(window), PULSE_TIMER, PULSE_FRAME_MS, None);
+        } else {
+            let _ = KillTimer(Some(window), PULSE_TIMER);
+        }
     }
     STATE.with_borrow_mut(|state| {
-        state.pulsing_since = pulses.then(Instant::now);
+        // A blink already under way carries on in step
+        state.pulsing_since = pulses.then(|| state.pulsing_since.unwrap_or_else(Instant::now));
         state.thumbnails = thumbnails;
         state.arrangement = Some(arrangement);
     });
@@ -309,7 +362,64 @@ fn show(window: HWND, backward: bool) {
             overlay.show(area, |canvas| painter::paint_overlay(canvas, arrangement));
         }
     });
-    bring_to_front(window);
+}
+
+/// Asks a window to close, then watches for it to go
+fn close_window(window: HWND, target: HWND) {
+    STATE.with_borrow_mut(|state| {
+        state.closing.push(target);
+        state.closing_until = Some(Instant::now() + LONGEST_CLOSE);
+    });
+    closing::close(target);
+    // SAFETY: this call takes no pointers, and `window` is live
+    unsafe { SetTimer(Some(window), REFLOW_TIMER, REFLOW_CHECK_MS, None) };
+}
+
+/// Returns the pointer's position in the switcher's own pixels
+fn pointer_in_window(window: HWND) -> Option<(i32, i32)> {
+    let mut pointer = POINT::default();
+    // SAFETY: `pointer` outlives the calls, and `window` is live
+    unsafe {
+        GetCursorPos(&mut pointer).ok()?;
+        ScreenToClient(window, &mut pointer).ok().ok()?;
+    }
+    Some((pointer.x, pointer.y))
+}
+
+/// Returns the tile whose close button is at a position given in the monitor's pixels
+fn close_button_under(arrangement: &Arrangement, position: (i32, i32)) -> Option<usize> {
+    let tile = tile_under(arrangement, position)?;
+    let button = painter::close_button_area(arrangement.tiles.get(tile)?)?;
+    let scale = arrangement.dpi / DEFAULT_DPI;
+    let (x, y) = (position.0 as f32 / scale, position.1 as f32 / scale);
+    button.contains_point(x, y).then_some(tile)
+}
+
+/// Lays the windows out again once any that were asked to close have gone
+fn watch_closing(window: HWND) {
+    let (any_closed, done) = STATE.with_borrow_mut(|state| {
+        let watched = state.closing.len();
+        state.closing.retain(|&window| !closing::has_closed(window));
+        let overdue = state.closing_until.is_none_or(|end| Instant::now() > end);
+        let done = state.closing.is_empty() || overdue;
+        (state.closing.len() < watched, done)
+    });
+    if done {
+        stop_watching_closing(window);
+    }
+    if any_closed {
+        reflow(window);
+    }
+}
+
+/// Forgets the windows that were asked to close
+fn stop_watching_closing(window: HWND) {
+    // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
+    let _ = unsafe { KillTimer(Some(window), REFLOW_TIMER) };
+    STATE.with_borrow_mut(|state| {
+        state.closing.clear();
+        state.closing_until = None;
+    });
 }
 
 /// Redraws the switcher with the wants-attention outline at its strength for this moment
@@ -363,11 +473,12 @@ fn show_thumbnails(window: HWND, tiles: &[Tile], scale: f32) -> Vec<Option<Thumb
 
 /// Acts on a key pressed while the switcher is open
 fn handle_key(window: HWND, key: VIRTUAL_KEY) {
+    // SAFETY: this call takes no pointers
+    let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
     match key {
         VK_ESCAPE => hide(window),
         VK_RETURN => switch_to_selected(window),
-        // SAFETY: this call takes no pointers
-        _ => move_selection(window, key, unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0),
+        _ => move_selection(window, key, shift),
     }
 }
 
@@ -407,8 +518,11 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
             return false;
         };
         let tile = position.and_then(|position| tile_under(arrangement, position));
+        let on_close = position.is_some_and(|at| close_button_under(arrangement, at).is_some());
         let released = arrangement.pressed_tile();
-        let changed = arrangement.point_at(tile, pressed);
+        // A press on the close button is not a press on the tile
+        let moved = arrangement.point_at(tile, pressed && !on_close);
+        let changed = arrangement.point_at_close(on_close) || moved;
         let held = arrangement.pressed_tile();
         if released != held {
             for (tile, factor) in [(released, 1.0), (held, PRESSED_SCALE)] {
@@ -418,6 +532,11 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
                 }
             }
         }
+        if changed
+            && let (Some(overlay), Some(arrangement)) = (&mut state.overlay, &state.arrangement)
+        {
+            overlay.redraw(|canvas| painter::paint_overlay(canvas, arrangement));
+        }
         changed
     });
     if changed {
@@ -426,18 +545,21 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
     }
 }
 
-/// Switches to the window whose tile the button was released on
+/// Closes the window whose close button the button was released on, or else switches to the
+/// window whose tile it was released on
 fn click(window: HWND, position: (i32, i32)) {
     let hit = STATE.with_borrow_mut(|state| {
         let arrangement = state.arrangement.as_mut()?;
-        let tile = tile_under(arrangement, position)?;
-        arrangement.select(tile);
-        Some(())
+        if let Some(tile) = close_button_under(arrangement, position) {
+            return Some(Some(arrangement.tiles.get(tile)?.window));
+        }
+        arrangement.select(tile_under(arrangement, position)?);
+        Some(None)
     });
-    if hit.is_some() {
-        switch_to_selected(window);
-    } else {
-        set_pointed(window, Some(position), false);
+    match hit {
+        Some(Some(target)) => close_window(window, target),
+        Some(None) => switch_to_selected(window),
+        None => set_pointed(window, Some(position), false),
     }
 }
 
@@ -510,6 +632,7 @@ fn hide(window: HWND) {
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
     // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
     let _ = unsafe { KillTimer(Some(window), PULSE_TIMER) };
+    stop_watching_closing(window);
     STATE.with_borrow_mut(|state| {
         if let Some(overlay) = &state.overlay {
             overlay.hide();
@@ -580,6 +703,7 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_TIMER if wparam.0 == PULSE_TIMER => pulse(window),
+        WM_TIMER if wparam.0 == REFLOW_TIMER => watch_closing(window),
         // Keys arrive as system keys while Alt is held
         WM_KEYDOWN | WM_SYSKEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
         // Left to Windows, these would open the window menu or beep

@@ -32,6 +32,9 @@ const BAR_STATE_GAP: f32 = 16.0;
 const DIMMED_ATTENTION: f32 = 0.4;
 // A glyph in the Segoe Fluent Icons font
 const WARNING_GLYPH: &str = "\u{E7BA}";
+const CLOSE_GLYPH: &str = "\u{E8BB}";
+// The red of a title bar's close button under the pointer
+const CLOSE_HOVERED: Color = Color(0xC42B1CFF);
 // A glyph in the Segoe UI Symbol font
 const SPEAKER_GLYPH: &str = "\u{1F50A}";
 
@@ -54,8 +57,41 @@ pub fn paint_overlay(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
                 draw_monitor_badge(canvas, icon, thumbnail);
             }
         }
+        draw_close_button(canvas, arrangement);
         Ok(())
     })
+}
+
+/// Returns where a tile's close button goes, in the top right corner of its thumbnail, or
+/// nothing if the window cannot be closed or the thumbnail is too small to hold one
+pub fn close_button_area(tile: &Tile) -> Option<Rect> {
+    let thumbnail = shelves::thumbnail_area(tile.area);
+    let fits = thumbnail.width.min(thumbnail.height) >= BADGE_HEIGHT * 2.0;
+    // Windows stops a normal app from closing one that runs as administrator
+    (fits && !tile.state.administrator).then(|| {
+        Rect::new(
+            thumbnail.right() - BADGE_MARGIN - BADGE_HEIGHT,
+            thumbnail.y + BADGE_MARGIN,
+            BADGE_HEIGHT,
+            BADGE_HEIGHT,
+        )
+    })
+}
+
+/// Draws the close button of the tile under the pointer, red while the pointer is on it
+fn draw_close_button(canvas: &Canvas, arrangement: &Arrangement) {
+    let hovered = arrangement
+        .hovered
+        .and_then(|tile| arrangement.tiles.get(tile));
+    if let Some(area) = hovered.and_then(close_button_area) {
+        let backing = if arrangement.close_hovered {
+            CLOSE_HOVERED
+        } else {
+            BADGE_BACKING
+        };
+        canvas.fill(area, BADGE_RADIUS, backing);
+        canvas.text(CLOSE_GLYPH, Font::Symbol, area, Palette::DARK.text);
+    }
 }
 
 /// Draws the window's states on a dark badge in the thumbnail's bottom left corner
@@ -249,5 +285,44 @@ fn centered(slot: Rect, height: f32) -> Rect {
         y: slot.y + (slot.height - height) / 2.0,
         height,
         ..slot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::HWND;
+
+    use super::*;
+    use crate::window_state::WindowState;
+
+    fn tile(width: f32, height: f32, administrator: bool) -> Tile {
+        Tile {
+            window: HWND::default(),
+            group: 0,
+            area: Rect::new(0.0, 0.0, width, height),
+            title: String::new(),
+            last_active: None,
+            icon: None,
+            monitor: None,
+            state: WindowState {
+                administrator,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_close_button_sits_inside_the_thumbnail() {
+        let tile = tile(300.0, 200.0, false);
+        let thumbnail = shelves::thumbnail_area(tile.area);
+        let button = close_button_area(&tile).unwrap();
+        assert!(button.x >= thumbnail.x && button.right() <= thumbnail.right());
+        assert!(button.y >= thumbnail.y && button.bottom() <= thumbnail.bottom());
+    }
+
+    #[test]
+    fn administrator_windows_and_small_thumbnails_get_no_close_button() {
+        assert!(close_button_area(&tile(300.0, 200.0, true)).is_none());
+        assert!(close_button_area(&tile(40.0, 40.0, false)).is_none());
     }
 }

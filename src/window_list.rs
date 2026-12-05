@@ -7,13 +7,9 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
     GetLastActivePopup, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
@@ -23,6 +19,7 @@ use windows::core::{BOOL, PWSTR, Result};
 
 use crate::app_info::{self, AppIcon};
 use crate::audio;
+use crate::desktops::{Desktop, Desktops};
 use crate::recency;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
@@ -36,7 +33,7 @@ struct ProcessInfo {
 
 /// Returns the windows Mosaic would show, frontmost first
 fn switchable_windows() -> Result<Vec<HWND>> {
-    let desktops = desktop_manager()?;
+    let desktops = Desktops::read()?;
     let windows = top_level_windows()?;
     Ok(windows
         .into_iter()
@@ -49,18 +46,28 @@ pub struct App {
     pub icon: Option<Rc<AppIcon>>,
     pub windows: Vec<HWND>,
     pub playing_audio: bool,
+    // The desktop its windows are on, or nothing if that is the current one
+    pub desktop: Option<Desktop>,
 }
 
 /// Returns the windows Mosaic would show, grouped by app, most recently used first, along with
 /// the window a quick switch would go to
+///
+/// Apps on the current desktop come first, then those on each other desktop in Task View's
+/// order, so an app with windows on two desktops is listed once for each
 pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
     let windows = windows_by_recency()?;
     let quick_switch = quick_switch(&windows, backward);
-    let by_program = windows.into_iter().map(|window| (program(window), window));
+    let desktops = Desktops::read().ok();
+    let by_program = windows.into_iter().map(|window| {
+        let desktops = desktops.as_ref();
+        let desktop = desktops.and_then(|desktops| desktops.other_desktop_of(window));
+        ((desktop, program(window)), window)
+    });
     let apps = group_in_order(by_program).into_iter();
     let playing = playing_programs();
-    let apps = apps
-        .map(|((program, path), windows)| {
+    let mut apps: Vec<App> = apps
+        .map(|((desktop, (program, path)), windows)| {
             // Browsers and others play sound from a helper process of the same program
             let playing_audio = path.is_some() && playing.contains(&path);
             let path = path.as_deref();
@@ -69,9 +76,12 @@ pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
                 icon: path.and_then(app_info::icon).map(Rc::new),
                 windows,
                 playing_audio,
+                desktop,
             }
         })
         .collect();
+    // A stable sort, so each desktop's apps stay most recently used first
+    apps.sort_by_key(|app| app.desktop.as_ref().map(Desktop::order));
     Ok((apps, quick_switch))
 }
 
@@ -163,16 +173,6 @@ fn group_in_order<K: PartialEq, V>(pairs: impl IntoIterator<Item = (K, V)>) -> V
     groups
 }
 
-/// Creates the object that reports which virtual desktop a window is on
-fn desktop_manager() -> Result<IVirtualDesktopManager> {
-    // SAFETY: COM is initialized on this thread before the manager is created, and repeat
-    // initializations on the same thread are harmless
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)
-    }
-}
-
 /// Returns every top-level window, frontmost first
 fn top_level_windows() -> Result<Vec<HWND>> {
     let mut windows = Vec::new();
@@ -195,7 +195,7 @@ unsafe extern "system" fn collect_window(window: HWND, list: LPARAM) -> BOOL {
 }
 
 /// Applies the rules that decide whether Alt+Tab offers a window
-fn is_switchable(window: HWND, desktops: &IVirtualDesktopManager) -> bool {
+fn is_switchable(window: HWND, desktops: &Desktops) -> bool {
     // SAFETY: these calls take only a window handle, and stale handles simply fail
     let (visible, extended_style) = unsafe {
         (
@@ -215,7 +215,7 @@ fn is_switchable(window: HWND, desktops: &IVirtualDesktopManager) -> bool {
 
     // Windows cloaks windows on other desktops, which still belong in the list, and also
     // background app frames, which don't
-    !is_cloaked(window) || is_on_other_desktop(window, desktops)
+    !is_cloaked(window) || desktops.is_elsewhere(window)
 }
 
 /// Returns whether this is the window Alt+Tab uses to represent its owner chain
@@ -248,13 +248,6 @@ fn is_cloaked(window: HWND) -> bool {
         )
     };
     result.is_ok() && cloaked != 0
-}
-
-/// Returns whether the window is on a virtual desktop other than the current one
-fn is_on_other_desktop(window: HWND, desktops: &IVirtualDesktopManager) -> bool {
-    // SAFETY: the manager is a live COM object, and stale handles simply fail
-    let on_current = unsafe { desktops.IsWindowOnCurrentVirtualDesktop(window) };
-    on_current.is_ok_and(|on_current| !on_current.as_bool())
 }
 
 /// Returns the window's title, which is empty if it has none

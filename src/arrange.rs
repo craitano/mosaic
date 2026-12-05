@@ -28,6 +28,7 @@ pub const PRESSED_SCALE: f32 = 0.96;
 // Number keys can only reach the first nine groups
 const NUMBERED_GROUPS: usize = 9;
 const SPEAKER_SIZE: f32 = 18.0;
+const SECTION_LABEL_INSET: f32 = 10.0;
 
 pub struct Tile {
     pub window: HWND,
@@ -53,6 +54,7 @@ pub struct Label {
 
 #[derive(Clone, Copy)]
 pub enum TextStyle {
+    Section,
     GroupName,
     GroupNumber,
     BarTitle,
@@ -182,7 +184,11 @@ pub fn arrange(
     theme: Theme,
     dpi: f32,
 ) -> Arrangement {
-    let window_counts: Vec<usize> = apps.iter().map(|app| app.windows.len()).collect();
+    let sections = sections(apps);
+    let window_counts: Vec<Vec<usize>> = sections
+        .iter()
+        .map(|section| section.iter().map(|app| app.windows.len()).collect())
+        .collect();
     let layout = shelves::layout(
         &window_counts,
         max_width - PADDING * 2.0,
@@ -199,7 +205,22 @@ pub fn arrange(
         let rows = a.area.y.total_cmp(&b.area.y);
         rows.then(a.area.x.total_cmp(&b.area.x))
     });
-    let (labels, icons, speakers) = headers(&groups);
+    let (mut labels, icons, speakers) = headers(&groups);
+    // The first section is the current desktop, which needs no label
+    for (section, &area) in sections.iter().skip(1).zip(&layout.labels) {
+        let desktop = section.first().and_then(|app| app.desktop.as_ref());
+        labels.push(Label {
+            text: desktop
+                .map(|desktop| desktop.name.clone())
+                .unwrap_or_default(),
+            area: Rect {
+                x: area.x + SECTION_LABEL_INSET,
+                width: area.width - SECTION_LABEL_INSET,
+                ..place(area)
+            },
+            style: TextStyle::Section,
+        });
+    }
     let bar_top = PADDING + layout.height + BAR_GAP;
     Arrangement {
         width: layout.width + PADDING * 2.0,
@@ -218,6 +239,11 @@ pub fn arrange(
         attention_strength: 1.0,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }
+}
+
+/// Splits apps into runs that share a desktop, which are the sections of the switcher
+fn sections(apps: &[App]) -> Vec<&[App]> {
+    apps.chunk_by(|a, b| a.desktop == b.desktop).collect()
 }
 
 /// Lists every window's tile in the order the selection steps through them
@@ -315,6 +341,7 @@ mod tests {
             icon: None,
             windows: vec![HWND::default(); windows],
             playing_audio: false,
+            desktop: None,
         }
     }
 

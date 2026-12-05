@@ -39,6 +39,7 @@ use crate::closing;
 use crate::navigation;
 use crate::overlay::Overlay;
 use crate::painter;
+use crate::peek::Peek;
 use crate::recency;
 use crate::shelves::{self, Rect};
 use crate::theme::Theme;
@@ -58,6 +59,9 @@ const OPEN_TIMER: usize = 1;
 const PULSE_TIMER: usize = 2;
 const PULSE_FRAME_MS: u32 = 33;
 const REFLOW_TIMER: usize = 3;
+const PEEK_TIMER: usize = 4;
+// How long the selection stays on a window before the window is shown full size
+const PEEK_DELAY_MS: u32 = 600;
 const REFLOW_CHECK_MS: u32 = 50;
 // How long the switcher watches a window it asked to close, which may ask to save first
 const LONGEST_CLOSE: Duration = Duration::from_secs(5);
@@ -103,6 +107,16 @@ struct State {
     waiting: Option<bool>,
     // When the switcher was shown, while a wants-attention outline is blinking
     pulsing_since: Option<Instant>,
+    // Shows the selected window full size behind the switcher
+    peek: Option<Peek>,
+    // Whether a window is being shown full size, so that the next one selected is shown at once
+    peeking: bool,
+    // Whether the window to show full size is the one under the pointer, not the selected one:
+    // whichever of the pointer and the keyboard was used last decides
+    peek_follows_pointer: bool,
+    // Where the pointer was when the switcher opened, until it moves, so that a pointer that
+    // just happens to be over the switcher is not taken for pointing
+    resting_pointer: Option<(i32, i32)>,
     // The usable area and DPI of the monitor the switcher is shown on
     monitor: Option<(RECT, f32)>,
     // Windows asked to close that are still open, and when to stop watching them
@@ -153,8 +167,11 @@ pub fn create() -> Result<()> {
     };
     apply_backdrop(window)?;
     WINDOW.store(window.0 as isize, Ordering::Relaxed);
-    // Without the overlay the switcher still works, so a failure is ignored
-    STATE.with_borrow_mut(|state| state.overlay = Overlay::create(window).ok());
+    // Without the overlay or the peek the switcher still works, so a failure is ignored
+    STATE.with_borrow_mut(|state| {
+        state.overlay = Overlay::create(window).ok();
+        state.peek = Peek::create().ok();
+    });
     attention::start(window);
     Ok(())
 }
@@ -277,6 +294,10 @@ fn show(window: HWND, backward: bool) {
             arrangement.select_window(window);
         }
     });
+    STATE.with_borrow_mut(|state| {
+        state.peek_follows_pointer = false;
+        state.resting_pointer = pointer_in_window(window);
+    });
     bring_to_front(window);
 }
 
@@ -362,6 +383,45 @@ fn lay_out(
             overlay.show(area, |canvas| painter::paint_overlay(canvas, arrangement));
         }
     });
+    follow_selection(window);
+}
+
+/// Shows the window now selected or pointed at full size if another was being shown, and
+/// otherwise starts the wait before showing it
+fn follow_selection(window: HWND) {
+    let peeking = STATE.with_borrow_mut(|state| {
+        if state.peeking {
+            show_peek(state, window);
+        }
+        state.peeking
+    });
+    if !peeking {
+        // SAFETY: this call takes no pointers, and `window` is live
+        unsafe { SetTimer(Some(window), PEEK_TIMER, PEEK_DELAY_MS, None) };
+    }
+}
+
+/// Starts showing a window full size, now that the selection or the pointer has stayed on it
+fn start_peeking(window: HWND) {
+    // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
+    let _ = unsafe { KillTimer(Some(window), PEEK_TIMER) };
+    STATE.with_borrow_mut(|state| {
+        state.peeking = true;
+        show_peek(state, window);
+    });
+}
+
+/// Shows the window under the pointer full size behind the switcher if the pointer was used
+/// last and is over one, and the selected window otherwise
+fn show_peek(state: &mut State, window: HWND) {
+    let Some(arrangement) = &state.arrangement else {
+        return;
+    };
+    let pointed = arrangement.hovered.filter(|_| state.peek_follows_pointer);
+    let tile = pointed.unwrap_or(arrangement.selected);
+    if let (Some(peek), Some(tile)) = (&mut state.peek, arrangement.tiles.get(tile)) {
+        peek.show(tile.window, window);
+    }
 }
 
 /// Asks a window to close, then watches for it to go
@@ -493,6 +553,8 @@ fn move_selection(window: HWND, key: VIRTUAL_KEY, shift: bool) {
     if moved.is_some() {
         // SAFETY: this call takes only a window handle
         let _ = unsafe { InvalidateRect(Some(window), None, true) };
+        STATE.with_borrow_mut(|state| state.peek_follows_pointer = false);
+        follow_selection(window);
     }
 }
 
@@ -513,11 +575,18 @@ fn point(window: HWND, position: (i32, i32), pressed: bool) {
 /// Records the tile under a position in the monitor's pixels, or none when the pointer has
 /// left, then shrinks the pressed tile's thumbnail and redraws if the highlight changed
 fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
-    let changed = STATE.with_borrow_mut(|state| {
+    let (changed, pointed_elsewhere) = STATE.with_borrow_mut(|state| {
         let Some(arrangement) = state.arrangement.as_mut() else {
-            return false;
+            return (false, false);
         };
+        if position != state.resting_pointer {
+            state.resting_pointer = None;
+        }
         let tile = position.and_then(|position| tile_under(arrangement, position));
+        let pointed_elsewhere = tile != arrangement.hovered && state.resting_pointer.is_none();
+        if pointed_elsewhere {
+            state.peek_follows_pointer = true;
+        }
         let on_close = position.is_some_and(|at| close_button_under(arrangement, at).is_some());
         let released = arrangement.pressed_tile();
         // A press on the close button is not a press on the tile
@@ -537,11 +606,14 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
         {
             overlay.redraw(|canvas| painter::paint_overlay(canvas, arrangement));
         }
-        changed
+        (changed, pointed_elsewhere)
     });
     if changed {
         // SAFETY: this call takes only a window handle
         let _ = unsafe { InvalidateRect(Some(window), None, true) };
+    }
+    if pointed_elsewhere {
+        follow_selection(window);
     }
 }
 
@@ -632,8 +704,14 @@ fn hide(window: HWND) {
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
     // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
     let _ = unsafe { KillTimer(Some(window), PULSE_TIMER) };
+    // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
+    let _ = unsafe { KillTimer(Some(window), PEEK_TIMER) };
     stop_watching_closing(window);
     STATE.with_borrow_mut(|state| {
+        if let Some(peek) = &mut state.peek {
+            peek.hide();
+        }
+        state.peeking = false;
         if let Some(overlay) = &state.overlay {
             overlay.hide();
         }
@@ -704,6 +782,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam.0 == PULSE_TIMER => pulse(window),
         WM_TIMER if wparam.0 == REFLOW_TIMER => watch_closing(window),
+        WM_TIMER if wparam.0 == PEEK_TIMER => start_peeking(window),
         // Keys arrive as system keys while Alt is held
         WM_KEYDOWN | WM_SYSKEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
         // Left to Windows, these would open the window menu or beep

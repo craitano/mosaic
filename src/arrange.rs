@@ -79,6 +79,8 @@ pub struct Arrangement {
     pub selected: usize,
     pub hovered: Option<usize>,
     pub pressed: bool,
+    // Whether the pointer is over the hovered tile's close button
+    pub close_hovered: bool,
     pub attention_strength: f32,
     bar_area: Rect,
 }
@@ -97,6 +99,13 @@ impl Arrangement {
         let changed = (self.hovered, self.pressed) != (tile, pressed);
         self.hovered = tile;
         self.pressed = pressed;
+        changed
+    }
+
+    /// Records whether the pointer is over a close button, returning whether that changed
+    pub fn point_at_close(&mut self, on_close: bool) -> bool {
+        let changed = self.close_hovered != on_close;
+        self.close_hovered = on_close;
         changed
     }
 
@@ -205,6 +214,7 @@ pub fn arrange(
         selected: 0,
         hovered: None,
         pressed: false,
+        close_hovered: false,
         attention_strength: 1.0,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }

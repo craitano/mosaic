@@ -33,6 +33,7 @@ pub struct Palette {
     pub other_monitor: Color,
     pub warning: Color,
     pub shield: Color,
+    pub sound: Color,
     pub attention: Color,
     pub attention_outline: Color,
 }
@@ -49,7 +50,8 @@ impl Palette {
         divider: Color(0xFFFFFF1F),
         other_monitor: Color(0xFFFFFF4D),
         warning: Color(0xFCE100FF),
-        shield: Color(0x7CC7F5FF),
+        shield: Color(0x33B8FFFF),
+        sound: Color(0x6FDC9AFF),
         attention: Color(0xFF7A1A73),
         attention_outline: Color(0xFF8A30FF),
     };
@@ -65,7 +67,8 @@ impl Palette {
         divider: Color(0x0000001F),
         other_monitor: Color(0x00000040),
         warning: Color(0x9D5D00FF),
-        shield: Color(0x8CCBF2FF),
+        shield: Color(0x2AA6F2FF),
+        sound: Color(0x18794AFF),
         attention: Color(0xE8590C59),
         attention_outline: Color(0xD9500AFF),
     };

@@ -27,9 +27,7 @@ const GROUP_NUMBER_SIZE: f32 = 16.0;
 pub const PRESSED_SCALE: f32 = 0.96;
 // Number keys can only reach the first nine groups
 const NUMBERED_GROUPS: usize = 9;
-const SPEAKER_SIZE: f32 = 16.0;
-// A glyph in the Segoe Fluent Icons font
-pub const SPEAKER_GLYPH: &str = "\u{E767}";
+const SPEAKER_SIZE: f32 = 18.0;
 
 pub struct Tile {
     pub window: HWND,
@@ -55,7 +53,6 @@ pub struct Label {
 
 #[derive(Clone, Copy)]
 pub enum TextStyle {
-    Symbol,
     GroupName,
     GroupNumber,
     BarTitle,
@@ -76,6 +73,8 @@ pub struct Arrangement {
     pub groups: Vec<Rect>,
     pub labels: Vec<Label>,
     pub icons: Vec<Icon>,
+    // Where a speaker is drawn, for each group whose app is playing audio
+    pub speakers: Vec<Rect>,
     pub tiles: Vec<Tile>,
     pub selected: usize,
     pub hovered: Option<usize>,
@@ -191,7 +190,7 @@ pub fn arrange(
         let rows = a.area.y.total_cmp(&b.area.y);
         rows.then(a.area.x.total_cmp(&b.area.x))
     });
-    let (labels, icons) = headers(&groups);
+    let (labels, icons, speakers) = headers(&groups);
     let bar_top = PADDING + layout.height + BAR_GAP;
     Arrangement {
         width: layout.width + PADDING * 2.0,
@@ -201,6 +200,7 @@ pub fn arrange(
         groups: groups.iter().map(|(group, _)| place(group.area)).collect(),
         labels,
         icons,
+        speakers,
         tiles: tiles(&groups),
         selected: 0,
         hovered: None,
@@ -225,11 +225,7 @@ fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
                     .map(|time| recency::describe(time.elapsed())),
                 icon: app.icon.clone(),
                 monitor: monitors.icon(window),
-                state: WindowState {
-                    // With several windows the speaker goes on the group instead
-                    playing_audio: app.playing_audio && app.windows.len() == 1,
-                    ..WindowState::of(window)
-                },
+                state: WindowState::of(window),
             });
         }
     }
@@ -238,8 +234,8 @@ fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
 
 /// Describes each group's header: its number and speaker at the right, then its icon and
 /// app name
-fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>) {
-    let (mut labels, mut icons) = (Vec::new(), Vec::new());
+fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>, Vec<Rect>) {
+    let (mut labels, mut icons, mut speakers) = (Vec::new(), Vec::new(), Vec::new());
     for (index, (group, app)) in groups.iter().enumerate() {
         let mut header = place(group.header);
         if index < NUMBERED_GROUPS {
@@ -249,13 +245,10 @@ fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>) {
                 style: TextStyle::GroupNumber,
             });
         }
-        // Windows reports sound for each app, so it cannot be pinned on one of several windows
-        if app.playing_audio && app.windows.len() > 1 {
-            labels.push(Label {
-                text: SPEAKER_GLYPH.to_string(),
-                area: take_right(&mut header, SPEAKER_SIZE, HEADER_GAP),
-                style: TextStyle::Symbol,
-            });
+        // Windows reports sound for each app, not each window, so the speaker goes on the group
+        if app.playing_audio {
+            let slot = take_right(&mut header, SPEAKER_SIZE, HEADER_GAP);
+            speakers.push(slot);
         }
         if let Some(image) = app.icon.clone() {
             let area = centered_square(take_left(&mut header, ICON_SIZE, HEADER_GAP));
@@ -267,7 +260,7 @@ fn headers(groups: &[(&Group, &App)]) -> (Vec<Label>, Vec<Icon>) {
             style: TextStyle::GroupName,
         });
     }
-    (labels, icons)
+    (labels, icons, speakers)
 }
 
 /// Splits `width` off the left of an area, returning that part and shrinking the rest
@@ -315,35 +308,15 @@ mod tests {
         }
     }
 
-    fn speakers(arrangement: &Arrangement) -> (usize, usize) {
-        let on_groups = arrangement.labels.iter();
-        let on_windows = arrangement.tiles.iter();
-        (
-            on_groups
-                .filter(|label| matches!(label.style, TextStyle::Symbol))
-                .count(),
-            on_windows.filter(|tile| tile.state.playing_audio).count(),
-        )
-    }
-
     #[test]
-    fn sound_is_marked_on_an_apps_only_window() {
-        let playing = App {
+    fn sound_is_marked_on_the_group_however_many_windows_it_has() {
+        let playing = |windows| App {
             playing_audio: true,
-            ..app(1)
+            ..app(windows)
         };
-        let arrangement = arrange(&[playing, app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
-        assert_eq!(speakers(&arrangement), (0, 1));
-    }
-
-    #[test]
-    fn sound_is_marked_on_the_group_of_an_app_with_several_windows() {
-        let playing = App {
-            playing_audio: true,
-            ..app(3)
-        };
-        let arrangement = arrange(&[playing, app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
-        assert_eq!(speakers(&arrangement), (1, 0));
+        let apps = [playing(1), playing(3), app(2)];
+        let arrangement = arrange(&apps, 1200.0, 700.0, Theme::Dark, 96.0);
+        assert_eq!(arrangement.speakers.len(), 2);
     }
 
     #[test]

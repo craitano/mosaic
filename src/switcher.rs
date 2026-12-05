@@ -389,13 +389,9 @@ fn lay_out(
 /// Shows the window now selected or pointed at full size if another was being shown, and
 /// otherwise starts the wait before showing it
 fn follow_selection(window: HWND) {
-    let peeking = STATE.with_borrow_mut(|state| {
-        if state.peeking {
-            show_peek(state, window);
-        }
-        state.peeking
-    });
-    if !peeking {
+    if STATE.with_borrow(|state| state.peeking) {
+        show_peek(window);
+    } else {
         // SAFETY: this call takes no pointers, and `window` is live
         unsafe { SetTimer(Some(window), PEEK_TIMER, PEEK_DELAY_MS, None) };
     }
@@ -405,23 +401,33 @@ fn follow_selection(window: HWND) {
 fn start_peeking(window: HWND) {
     // SAFETY: this call takes only a window handle, and fails harmlessly with no timer running
     let _ = unsafe { KillTimer(Some(window), PEEK_TIMER) };
-    STATE.with_borrow_mut(|state| {
-        state.peeking = true;
-        show_peek(state, window);
-    });
+    STATE.with_borrow_mut(|state| state.peeking = true);
+    show_peek(window);
 }
 
 /// Shows the window under the pointer full size behind the switcher if the pointer was used
 /// last and is over one, and the selected window otherwise
-fn show_peek(state: &mut State, window: HWND) {
-    let Some(arrangement) = &state.arrangement else {
+fn show_peek(window: HWND) {
+    let taken = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_ref()?;
+        let pointed = arrangement.hovered.filter(|_| state.peek_follows_pointer);
+        let tile = pointed.unwrap_or(arrangement.selected);
+        let target = arrangement.tiles.get(tile)?.window;
+        Some((state.peek.take()?, target))
+    });
+    let Some((mut peek, target)) = taken else {
         return;
     };
-    let pointed = arrangement.hovered.filter(|_| state.peek_follows_pointer);
-    let tile = pointed.unwrap_or(arrangement.selected);
-    if let (Some(peek), Some(tile)) = (&mut state.peek, arrangement.tiles.get(tile)) {
-        peek.show(tile.window, window);
-    }
+    // Asking Windows which desktop a window is on lets other messages in, and handling those
+    // needs the state, so the peek is taken out of it while it works
+    peek.show(target, window);
+    STATE.with_borrow_mut(|state| {
+        // The switcher may have closed in the meantime
+        if !state.peeking {
+            peek.hide();
+        }
+        state.peek = Some(peek);
+    });
 }
 
 /// Asks a window to close, then watches for it to go

@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
 use windows::core::Result;
@@ -43,6 +43,20 @@ impl Thumbnail {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
             rcDestination: area,
             opacity,
+            fVisible: true.into(),
+            ..Default::default()
+        };
+        // SAFETY: `properties` outlives the call, and the thumbnail is registered
+        unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) }
+    }
+
+    /// Shows one part of the previewed window stretched over an area of its window
+    pub fn place_part(&mut self, part: RECT, area: RECT) -> Result<()> {
+        self.area = area;
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE,
+            rcDestination: area,
+            rcSource: part,
             fVisible: true.into(),
             ..Default::default()
         };

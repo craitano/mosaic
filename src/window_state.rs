@@ -19,6 +19,7 @@ pub struct WindowState {
     pub not_responding: bool,
     pub wants_attention: bool,
     pub administrator: bool,
+    pub playing_audio: bool,
 }
 
 impl WindowState {
@@ -36,6 +37,8 @@ impl WindowState {
             not_responding,
             wants_attention: attention::wanted_by(window),
             administrator: runs_as_administrator(window),
+            // Windows reports sound for each app, not each window, so the caller decides
+            playing_audio: false,
         }
     }
 
@@ -44,6 +47,7 @@ impl WindowState {
         let states = [
             (self.not_responding, "Not responding"),
             (self.wants_attention, "Wants attention"),
+            (self.playing_audio, "Playing audio"),
             (self.administrator, "Administrator"),
             (self.minimized, "Minimized"),
         ];

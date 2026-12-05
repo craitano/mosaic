@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR, Result};
 
 use crate::app_info::{self, AppIcon};
+use crate::audio;
 use crate::recency;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
@@ -47,6 +48,7 @@ pub struct App {
     pub name: String,
     pub icon: Option<Rc<AppIcon>>,
     pub windows: Vec<HWND>,
+    pub playing_audio: bool,
 }
 
 /// Returns the windows Mosaic would show, grouped by app, most recently used first, along with
@@ -56,17 +58,29 @@ pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
     let quick_switch = quick_switch(&windows, backward);
     let by_program = windows.into_iter().map(|window| (program(window), window));
     let apps = group_in_order(by_program).into_iter();
+    let playing = playing_programs();
     let apps = apps
         .map(|((program, path), windows)| {
+            // Browsers and others play sound from a helper process of the same program
+            let playing_audio = path.is_some() && playing.contains(&path);
             let path = path.as_deref();
             App {
                 name: path.and_then(app_info::display_name).unwrap_or(program),
                 icon: path.and_then(app_info::icon).map(Rc::new),
                 windows,
+                playing_audio,
             }
         })
         .collect();
     Ok((apps, quick_switch))
+}
+
+/// Returns the paths of the programs that are making sound
+fn playing_programs() -> Vec<Option<String>> {
+    let processes = audio::playing_processes().into_iter();
+    processes
+        .map(|process| process_info(process).path)
+        .collect()
 }
 
 /// Returns the window a quick switch would go to

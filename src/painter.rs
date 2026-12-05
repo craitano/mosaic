@@ -2,7 +2,7 @@
 
 use windows::core::Result;
 
-use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
+use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, SPEAKER_GLYPH, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
 use crate::monitors::MonitorIcon;
 use crate::palette::Palette;
@@ -108,6 +108,7 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
 fn write(canvas: &Canvas, label: &Label, palette: Palette) {
     let (font, color) = match label.style {
         TextStyle::GroupName => (Font::GroupName, palette.text),
+        TextStyle::Symbol => (Font::Symbol, palette.secondary_text),
         TextStyle::BarTitle => (Font::BarTitle, palette.text),
         TextStyle::GroupNumber => {
             let radius = label.area.width / 2.0;
@@ -148,6 +149,10 @@ fn write_caption(canvas: &Canvas, tile: &Tile, area: Rect, palette: Palette) -> 
     if tile.state.not_responding && fits(MARKER_WIDTH) {
         let slot = arrange::take_left(&mut title_area, MARKER_WIDTH, CAPTION_GAP);
         canvas.text(WARNING_GLYPH, Font::Symbol, slot, palette.warning);
+    }
+    if tile.state.playing_audio && fits(MARKER_WIDTH) {
+        let slot = arrange::take_left(&mut title_area, MARKER_WIDTH, CAPTION_GAP);
+        canvas.text(SPEAKER_GLYPH, Font::Symbol, slot, palette.secondary_text);
     }
     if tile.state.administrator && fits(SHIELD_WIDTH) {
         let slot = arrange::take_left(&mut title_area, SHIELD_WIDTH, CAPTION_GAP);

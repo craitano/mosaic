@@ -21,6 +21,7 @@ use crate::app_info::{self, AppIcon};
 use crate::audio;
 use crate::desktops::{Desktop, Desktops};
 use crate::recency;
+use crate::settings::Settings;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
 const UNKNOWN_APP: &str = "unknown";
@@ -124,9 +125,20 @@ fn program(window: HWND) -> (String, Option<String>) {
 /// Returns the windows Mosaic would show, most recently used first
 fn windows_by_recency() -> Result<Vec<HWND>> {
     let mut windows = switchable_windows()?;
+    let settings = Settings::load();
+    if settings.hides_anything() {
+        windows.retain(|&window| !is_hidden(window, &settings));
+    }
     // Windows not used since Mosaic started come last and keep their front-to-back order
     windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
     Ok(windows)
+}
+
+/// Returns whether the user has hidden the app a window belongs to
+fn is_hidden(window: HWND, settings: &Settings) -> bool {
+    let (program, path) = program(window);
+    let shown_name = path.as_deref().and_then(app_info::display_name);
+    settings.hides(&program, shown_name.as_deref())
 }
 
 /// Returns the window a quick switch goes to, given the windows most recently used first: the

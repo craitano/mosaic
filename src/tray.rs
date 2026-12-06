@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Result, w};
 
 use crate::keyboard_hook;
+use crate::settings;
 use crate::theme::Theme;
 use crate::tray_icon;
 
@@ -26,6 +27,7 @@ const ICON_ID: u32 = 1;
 const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const QUIT_COMMAND: usize = 1;
 const REPLACE_COMMAND: usize = 2;
+const SETTINGS_COMMAND: usize = 3;
 const TOOLTIP: &str = "Mosaic";
 
 /// Data owned by the tray window and freed when it is destroyed
@@ -156,6 +158,7 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
             REPLACE_COMMAND,
             w!("Replace Alt+Tab"),
         )?;
+        AppendMenuW(menu, MF_STRING, SETTINGS_COMMAND, w!("Settings"))?;
         AppendMenuW(menu, MF_STRING, QUIT_COMMAND, w!("Quit Mosaic"))?;
 
         // Without foreground the menu would not dismiss when clicking elsewhere
@@ -176,6 +179,7 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
         match command.0 as usize {
             QUIT_COMMAND => DestroyWindow(window)?,
             REPLACE_COMMAND => keyboard_hook::set_enabled(!keyboard_hook::enabled()),
+            SETTINGS_COMMAND => settings::open_in_editor(),
             _ => {}
         }
     }

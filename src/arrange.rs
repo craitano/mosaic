@@ -8,6 +8,7 @@ use crate::app_info::AppIcon;
 use crate::monitors::{MonitorIcon, Monitors};
 use crate::palette::Palette;
 use crate::recency;
+use crate::settings::Settings;
 use crate::shelves::{self, Group, Rect};
 use crate::theme::{self, Theme};
 use crate::window_list::{self, App};
@@ -195,7 +196,8 @@ pub fn arrange(
         max_height - PADDING * 2.0 - BOTTOM_BAR_HEIGHT,
     );
     let mut palette = Palette::default_for(theme);
-    if let Some(accent) = theme::accent_color() {
+    let chosen_accent = Settings::load().accent;
+    if let Some(accent) = chosen_accent.or_else(theme::accent_color) {
         palette.selection = accent;
     }
     let mut groups: Vec<(&Group, &App)> = layout.groups.iter().zip(apps).collect();

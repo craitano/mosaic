@@ -17,6 +17,7 @@ mod painter;
 mod palette;
 mod peek;
 mod recency;
+mod settings;
 mod shelves;
 mod single_instance;
 mod switcher;

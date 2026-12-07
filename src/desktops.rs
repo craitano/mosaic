@@ -1,16 +1,13 @@
 //! Tells which virtual desktop a window is on, with the desktops' names and order
 
-use std::ffi::c_void;
-
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW,
-};
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
-use windows::core::{GUID, HSTRING, PCWSTR, Result, w};
+use windows::core::{GUID, Result, w};
+
+use crate::registry;
 
 // Where Windows keeps the desktops' order and names, in a format it does not document
 const DESKTOPS_KEY: &str =
@@ -48,7 +45,7 @@ impl Desktops {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
             CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)?
         };
-        let order = read_value(DESKTOPS_KEY, w!("VirtualDesktopIDs"), RRF_RT_REG_BINARY);
+        let order = registry::read_bytes(DESKTOPS_KEY, w!("VirtualDesktopIDs"));
         Ok(Self {
             manager,
             order: order.as_deref().map(desktop_ids).unwrap_or_default(),
@@ -106,14 +103,7 @@ fn generic_name(position: Option<usize>) -> String {
 /// Returns the name the user gave a desktop
 fn stored_name(id: GUID) -> Option<String> {
     let key = format!("{DESKTOPS_KEY}\\Desktops\\{{{id:?}}}");
-    let bytes = read_value(&key, w!("Name"), RRF_RT_REG_SZ)?;
-    let (units, _) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = units
-        .iter()
-        .map(|&unit| u16::from_le_bytes(unit))
-        .take_while(|&unit| unit != 0)
-        .collect();
-    let name = String::from_utf16_lossy(&units);
+    let name = registry::read_text(&key, w!("Name"))?;
     (!name.is_empty()).then_some(name)
 }
 
@@ -130,43 +120,6 @@ fn desktop_ids(bytes: &[u8]) -> Vec<GUID> {
             )
         })
         .collect()
-}
-
-/// Reads a value of the given kind from the current user's registry settings
-fn read_value(key: &str, setting: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
-    let key = HSTRING::from(key);
-    let mut size = 0u32;
-    // SAFETY: `size` outlives the call, and with no buffer only the size is written
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            setting,
-            kind,
-            None,
-            None,
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-    }
-    let mut value = vec![0u8; size as usize];
-    // SAFETY: `value` and `size` outlive the call, and `size` matches the buffer
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            setting,
-            kind,
-            None,
-            Some(value.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-    }
-    value.truncate(size as usize);
-    Some(value)
 }
 
 #[cfg(test)]

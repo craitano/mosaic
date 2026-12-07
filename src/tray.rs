@@ -10,16 +10,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, MF_CHECKED, MF_STRING,
-    MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NULL,
-    WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_STRING, MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE,
+    WM_NULL, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{Result, w};
 
 use crate::keyboard_hook;
 use crate::settings;
+use crate::startup;
 use crate::theme::Theme;
 use crate::tray_icon;
 
@@ -28,6 +29,7 @@ const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const QUIT_COMMAND: usize = 1;
 const REPLACE_COMMAND: usize = 2;
 const SETTINGS_COMMAND: usize = 3;
+const STARTUP_COMMAND: usize = 4;
 const TOOLTIP: &str = "Mosaic";
 
 /// Data owned by the tray window and freed when it is destroyed
@@ -147,16 +149,17 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
     // SAFETY: `window` is the live tray window, and `menu` is valid until destroyed here
     unsafe {
         let menu = CreatePopupMenu()?;
-        let replacing = if keyboard_hook::enabled() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
         AppendMenuW(
             menu,
-            MF_STRING | replacing,
+            MF_STRING | check_mark(keyboard_hook::enabled()),
             REPLACE_COMMAND,
             w!("Replace Alt+Tab"),
+        )?;
+        AppendMenuW(
+            menu,
+            MF_STRING | check_mark(startup::enabled()),
+            STARTUP_COMMAND,
+            w!("Start with Windows"),
         )?;
         AppendMenuW(menu, MF_STRING, SETTINGS_COMMAND, w!("Settings"))?;
         AppendMenuW(menu, MF_STRING, QUIT_COMMAND, w!("Quit Mosaic"))?;
@@ -180,10 +183,16 @@ fn show_menu(window: HWND, position: POINT) -> Result<()> {
             QUIT_COMMAND => DestroyWindow(window)?,
             REPLACE_COMMAND => keyboard_hook::set_enabled(!keyboard_hook::enabled()),
             SETTINGS_COMMAND => settings::open_in_editor(),
+            STARTUP_COMMAND => startup::set_enabled(!startup::enabled()),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Returns the menu flag that shows or hides an item's check mark
+fn check_mark(checked: bool) -> MENU_ITEM_FLAGS {
+    if checked { MF_CHECKED } else { MF_UNCHECKED }
 }
 
 /// Reads the menu anchor packed into wParam by version 4 tray callbacks

@@ -1,7 +1,10 @@
 //! Reads an app's display name and icon from its program file
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::rc::Rc;
 
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -27,8 +30,35 @@ impl Drop for AppIcon {
     }
 }
 
+/// What the switcher shows for a program
+#[derive(Clone)]
+pub struct AppDetails {
+    /// The name the program file describes itself with, such as "Visual Studio Code"
+    pub name: Option<String>,
+    pub icon: Option<Rc<AppIcon>>,
+}
+
+thread_local! {
+    // Reading a program file takes a few milliseconds, so each program is read once and kept
+    // until Mosaic quits
+    static DETAILS: RefCell<HashMap<String, AppDetails>> = RefCell::default();
+}
+
+/// Returns the display name and icon of a program file
+pub fn details(path: &str) -> AppDetails {
+    if let Some(known) = DETAILS.with_borrow(|details| details.get(path).cloned()) {
+        return known;
+    }
+    let read = AppDetails {
+        name: display_name(path),
+        icon: icon(path).map(Rc::new),
+    };
+    DETAILS.with_borrow_mut(|details| details.insert(path.to_string(), read.clone()));
+    read
+}
+
 /// Returns the icon Windows shows for a program file
-pub fn icon(path: &str) -> Option<AppIcon> {
+fn icon(path: &str) -> Option<AppIcon> {
     let mut info = SHFILEINFOW::default();
     // SAFETY: `info` outlives the call, and its size is passed with it
     let found = unsafe {
@@ -44,7 +74,7 @@ pub fn icon(path: &str) -> Option<AppIcon> {
 }
 
 /// Returns the name a program file describes itself with, such as "Visual Studio Code"
-pub fn display_name(path: &str) -> Option<String> {
+fn display_name(path: &str) -> Option<String> {
     let path = HSTRING::from(path);
     // SAFETY: `version` is as large as Windows asked for and outlives the calls that read it
     let version = unsafe {

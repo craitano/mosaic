@@ -71,10 +71,11 @@ pub fn windows_by_app(backward: bool) -> Result<(Vec<App>, Option<HWND>)> {
         .map(|((desktop, (program, path)), windows)| {
             // Browsers and others play sound from a helper process of the same program
             let playing_audio = path.is_some() && playing.contains(&path);
-            let path = path.as_deref();
+            let details = path.as_deref().map(app_info::details);
+            let (name, icon) = details.map_or((None, None), |app| (app.name, app.icon));
             App {
-                name: path.and_then(app_info::display_name).unwrap_or(program),
-                icon: path.and_then(app_info::icon).map(Rc::new),
+                name: name.unwrap_or(program),
+                icon,
                 windows,
                 playing_audio,
                 desktop,
@@ -137,7 +138,7 @@ fn windows_by_recency() -> Result<Vec<HWND>> {
 /// Returns whether the user has hidden the app a window belongs to
 fn is_hidden(window: HWND, settings: &Settings) -> bool {
     let (program, path) = program(window);
-    let shown_name = path.as_deref().and_then(app_info::display_name);
+    let shown_name = path.and_then(|path| app_info::details(&path).name);
     settings.hides(&program, shown_name.as_deref())
 }
 

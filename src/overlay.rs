@@ -61,7 +61,8 @@ impl Overlay {
         };
         Ok(Self {
             window,
-            canvas: None,
+            // Made now because the first canvas takes long enough to hold up the first open
+            canvas: Canvas::for_bitmap().ok(),
             area: RECT::default(),
         })
     }

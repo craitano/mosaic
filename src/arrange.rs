@@ -3,8 +3,11 @@
 use std::rc::Rc;
 
 use windows::Win32::Foundation::HWND;
+use windows::core::GUID;
 
 use crate::app_info::AppIcon;
+use crate::desktops::{Desktop, Destination};
+use crate::menu::Menu;
 use crate::monitors::{MonitorIcon, Monitors};
 use crate::palette::Palette;
 use crate::recency;
@@ -30,10 +33,17 @@ pub const PRESSED_SCALE: f32 = 0.96;
 const NUMBERED_GROUPS: usize = 9;
 const SPEAKER_SIZE: f32 = 18.0;
 const SECTION_LABEL_INSET: f32 = 10.0;
+// How far a section reaches above and below its groups when it is highlighted
+const SECTION_MARGIN: f32 = 4.0;
+// How far a highlighted section stays from the switcher's sides, which is left of its label
+const SECTION_SIDE_INSET: f32 = 4.0;
+const STRIP_GAP: f32 = 8.0;
 
 pub struct Tile {
     pub window: HWND,
     pub group: usize,
+    // Which desktop's section it is in, counting from the top
+    pub section: usize,
     pub area: Rect,
     pub title: String,
     pub last_active: Option<String>,
@@ -68,6 +78,34 @@ pub struct Bar {
     pub state: Option<String>,
 }
 
+/// One desktop's part of the switcher
+struct Section {
+    area: Rect,
+    // Nothing for the current desktop
+    desktop: Option<GUID>,
+    // Which of the labels names it, if one does
+    label: Option<usize>,
+}
+
+/// Somewhere a dragged window can be dropped to move it to a desktop
+pub struct DropZone {
+    pub desktop: GUID,
+    pub name: String,
+    pub area: Rect,
+    /// Which of the labels names it, if one does
+    pub label: Option<usize>,
+    /// Whether the desktop has no windows, so that it is shown only while dragging
+    pub is_strip: bool,
+}
+
+/// A window being dragged to another desktop
+pub struct Drag {
+    pub tile: usize,
+    pub zones: Vec<DropZone>,
+    /// The zone under the pointer
+    pub target: Option<usize>,
+}
+
 pub struct Arrangement {
     pub width: f32,
     pub height: f32,
@@ -85,6 +123,9 @@ pub struct Arrangement {
     // Whether the pointer is over the hovered tile's close button
     pub close_hovered: bool,
     pub attention_strength: f32,
+    pub drag: Option<Drag>,
+    pub menu: Option<Menu>,
+    sections: Vec<Section>,
     bar_area: Rect,
 }
 
@@ -144,6 +185,92 @@ impl Arrangement {
     /// Returns the selected tile, or nothing if there are no windows
     pub fn selected_tile(&self) -> Option<&Tile> {
         self.tiles.get(self.selected)
+    }
+
+    /// Starts dragging a tile's window, which can then be dropped on any of the destinations
+    /// but its own desktop
+    pub fn start_drag(&mut self, tile: usize, destinations: Vec<Destination>) {
+        let Some(own) = self.tiles.get(tile).map(|tile| tile.section) else {
+            return;
+        };
+        let offered = destinations.into_iter().enumerate();
+        let mut zones: Vec<DropZone> = offered
+            .filter_map(|(index, destination)| {
+                let section = self.section_of(index, &destination);
+                let shown = section.and_then(|section| self.sections.get(section));
+                (section != Some(own)).then(|| DropZone {
+                    desktop: destination.id,
+                    name: destination.name,
+                    area: shown.map_or(self.bar_area, |section| section.area),
+                    label: shown.and_then(|section| section.label),
+                    is_strip: shown.is_none(),
+                })
+            })
+            .collect();
+        // Desktops with no windows have no section to drop on, so they share the bar's space
+        let strips = zones.iter().filter(|zone| zone.is_strip).count() as f32;
+        let width = (self.bar_area.width - STRIP_GAP * (strips - 1.0)) / strips;
+        let empty = zones.iter_mut().filter(|zone| zone.is_strip);
+        for (place, zone) in empty.enumerate() {
+            zone.area = Rect {
+                x: self.bar_area.x + place as f32 * (width + STRIP_GAP),
+                y: self.bar_area.y + BAR_PADDING,
+                width,
+                height: self.bar_area.height - BAR_PADDING,
+            };
+        }
+        self.drag = Some(Drag {
+            tile,
+            zones,
+            target: None,
+        });
+    }
+
+    /// Records which drop zone the pointer is over while dragging, returning whether that
+    /// changed
+    pub fn drag_to(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        let mut zones = drag.zones.iter();
+        let target = zones.position(|zone| zone.area.contains_point(x, y));
+        let changed = drag.target != target;
+        drag.target = target;
+        changed
+    }
+
+    /// Returns the window being dragged and the desktop it is over, if it is over one
+    pub fn drop_target(&self) -> Option<(HWND, GUID)> {
+        let drag = self.drag.as_ref()?;
+        let zone = drag.zones.get(drag.target?)?;
+        Some((self.tiles.get(drag.tile)?.window, zone.desktop))
+    }
+
+    /// Returns the destinations a tile's window could be moved to, which leaves out the desktop
+    /// it is on
+    pub fn destinations_for(
+        &self,
+        tile: usize,
+        destinations: Vec<Destination>,
+    ) -> Vec<Destination> {
+        let Some(own) = self.tiles.get(tile).map(|tile| tile.section) else {
+            return Vec::new();
+        };
+        let offered = destinations.into_iter().enumerate();
+        offered
+            .filter(|(index, destination)| self.section_of(*index, destination) != Some(own))
+            .map(|(_, destination)| destination)
+            .collect()
+    }
+
+    /// Returns the section showing a destination's windows, given the destination's place in
+    /// the list, or nothing if it has no windows
+    fn section_of(&self, index: usize, destination: &Destination) -> Option<usize> {
+        // The list starts with the current desktop, whose section records no desktop
+        let desktop = (index > 0).then_some(destination.id);
+        self.sections
+            .iter()
+            .position(|section| section.desktop == desktop)
     }
 
     /// Lays out the bar under the groups for the selected window: a dividing line, then the
@@ -208,19 +335,42 @@ pub fn arrange(
         rows.then(a.area.x.total_cmp(&b.area.x))
     });
     let (mut labels, icons, speakers) = headers(&groups);
-    // The first section is the current desktop, which needs no label
-    for (section, &area) in sections.iter().skip(1).zip(&layout.labels) {
+    let mut placed_sections = Vec::new();
+    for (index, section) in sections.iter().enumerate() {
         let desktop = section.first().and_then(|app| app.desktop.as_ref());
-        labels.push(Label {
-            text: desktop
-                .map(|desktop| desktop.name.clone())
-                .unwrap_or_default(),
-            area: Rect {
-                x: area.x + SECTION_LABEL_INSET,
-                width: area.width - SECTION_LABEL_INSET,
-                ..place(area)
-            },
-            style: TextStyle::Section,
+        // The first section is the current desktop, which needs no label
+        let label_area = index
+            .checked_sub(1)
+            .and_then(|label| layout.labels.get(label));
+        if let Some(&area) = label_area {
+            labels.push(Label {
+                text: desktop
+                    .map(|desktop| desktop.name.clone())
+                    .unwrap_or_default(),
+                area: Rect {
+                    x: area.x + SECTION_LABEL_INSET,
+                    width: area.width - SECTION_LABEL_INSET,
+                    ..place(area)
+                },
+                style: TextStyle::Section,
+            });
+        }
+        let members = groups
+            .iter()
+            .filter(|(_, app)| app.desktop.as_ref() == desktop);
+        let bottom = members
+            .map(|(group, _)| group.area.bottom())
+            .fold(0.0, f32::max);
+        let top = label_area.map_or(0.0, |area| area.y);
+        placed_sections.push(Section {
+            area: Rect::new(
+                SECTION_SIDE_INSET,
+                PADDING + top - SECTION_MARGIN,
+                layout.width + (PADDING - SECTION_SIDE_INSET) * 2.0,
+                bottom - top + SECTION_MARGIN * 2.0,
+            ),
+            desktop: desktop.map(Desktop::id),
+            label: label_area.map(|_| labels.len() - 1),
         });
     }
     let bar_top = PADDING + layout.height + BAR_GAP;
@@ -233,12 +383,15 @@ pub fn arrange(
         labels,
         icons,
         speakers,
-        tiles: tiles(&groups),
+        tiles: tiles(&groups, &sections),
         selected: 0,
         hovered: None,
         pressed: false,
         close_hovered: false,
         attention_strength: 1.0,
+        drag: None,
+        menu: None,
+        sections: placed_sections,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }
 }
@@ -249,14 +402,20 @@ fn sections(apps: &[App]) -> Vec<&[App]> {
 }
 
 /// Lists every window's tile in the order the selection steps through them
-fn tiles(groups: &[(&Group, &App)]) -> Vec<Tile> {
+fn tiles(groups: &[(&Group, &App)], sections: &[&[App]]) -> Vec<Tile> {
     let monitors = Monitors::connected();
     let mut tiles = Vec::new();
     for (index, (group, app)) in groups.iter().enumerate() {
+        let sharing_desktop = |section: &&[App]| {
+            let first = section.first();
+            first.is_some_and(|first| first.desktop == app.desktop)
+        };
+        let section = sections.iter().position(sharing_desktop).unwrap_or(0);
         for (&area, &window) in group.tiles.iter().zip(&app.windows) {
             tiles.push(Tile {
                 window,
                 group: index,
+                section,
                 area: place(area),
                 title: window_list::window_title(window),
                 last_active: recency::last_active(window)
@@ -431,6 +590,44 @@ mod tests {
             .map(|tile| tile.window.0 as usize)
             .collect();
         assert_eq!(apps_in_order, [0, 1, 3, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_dragged_window_can_be_dropped_on_any_desktop_but_its_own() {
+        let listed = |number: u128| Destination {
+            id: GUID::from_u128(number),
+            name: format!("Desktop {number}"),
+        };
+        let mut arrangement = arrange(&[app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
+        arrangement.start_drag(0, vec![listed(1), listed(2), listed(3)]);
+        let zones = &arrangement.drag.as_ref().unwrap().zones;
+        let offered: Vec<GUID> = zones.iter().map(|zone| zone.desktop).collect();
+        assert_eq!(offered, [2, 3].map(GUID::from_u128));
+        // Neither has windows, so they share the bar without overlapping
+        assert!(zones.iter().all(|zone| zone.is_strip));
+        assert!(zones[0].area.right() < zones[1].area.x);
+        assert!(zones[1].area.right() <= arrangement.width);
+
+        let second = zones[1].area;
+        assert_eq!(arrangement.drop_target(), None);
+        assert!(arrangement.drag_to(second.x + 1.0, second.y + 1.0));
+        assert!(!arrangement.drag_to(second.x + 2.0, second.y + 1.0));
+        let dropped = arrangement.drop_target().map(|(_, desktop)| desktop);
+        assert_eq!(dropped, Some(GUID::from_u128(3)));
+        assert!(arrangement.drag_to(1.0, 1.0));
+        assert_eq!(arrangement.drop_target(), None);
+    }
+
+    #[test]
+    fn a_window_is_not_offered_the_desktop_it_is_on() {
+        let listed = |number: u128| Destination {
+            id: GUID::from_u128(number),
+            name: String::new(),
+        };
+        let arrangement = arrange(&[app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let offered = arrangement.destinations_for(0, vec![listed(1), listed(2)]);
+        assert_eq!(offered, [listed(2)]);
+        assert!(arrangement.destinations_for(5, vec![listed(1)]).is_empty());
     }
 
     #[test]

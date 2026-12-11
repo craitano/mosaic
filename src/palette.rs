@@ -36,6 +36,8 @@ pub struct Palette {
     pub sound: Color,
     pub attention: Color,
     pub attention_outline: Color,
+    pub menu: Color,
+    pub close_item: Color,
 }
 
 impl Palette {
@@ -54,6 +56,8 @@ impl Palette {
         sound: Color(0x6FDC9AFF),
         attention: Color(0xFF7A1A73),
         attention_outline: Color(0xFF8A30FF),
+        menu: Color(0x2C2C2EFF),
+        close_item: Color(0xFF9A8FFF),
     };
 
     pub const LIGHT: Self = Self {
@@ -71,6 +75,8 @@ impl Palette {
         sound: Color(0x18794AFF),
         attention: Color(0xE8590C59),
         attention_outline: Color(0xD9500AFF),
+        menu: Color(0xFBFBFCFF),
+        close_item: Color(0xB3261EFF),
     };
 
     /// Returns the default palette for a Windows color mode

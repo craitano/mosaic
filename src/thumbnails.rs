@@ -64,6 +64,33 @@ impl Thumbnail {
         unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) }
     }
 
+    /// Changes how solid the preview is, out of 255
+    pub fn fade(&self, opacity: u8) {
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_OPACITY,
+            opacity,
+            ..Default::default()
+        };
+        // SAFETY: `properties` outlives the call, and the thumbnail is registered
+        let _ = unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) };
+    }
+
+    /// Moves the preview so that its middle is at a point, keeping its size
+    pub fn center_on(&mut self, x: i32, y: i32) {
+        let (width, height) = (
+            self.area.right - self.area.left,
+            self.area.bottom - self.area.top,
+        );
+        let (left, top) = (x - width / 2, y - height / 2);
+        self.area = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        self.scale(1.0);
+    }
+
     /// Shows the preview at a fraction of its size, around the same center
     pub fn scale(&self, factor: f32) {
         let properties = DWM_THUMBNAIL_PROPERTIES {

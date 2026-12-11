@@ -19,16 +19,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_MOUSE, SendInput, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetKeyState, INPUT, INPUT_MOUSE, ReleaseCapture, SendInput, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE,
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -36,6 +38,8 @@ use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
 use crate::attention;
 use crate::canvas::Canvas;
 use crate::closing;
+use crate::desktop_moves;
+use crate::menu::{Action, Menu};
 use crate::navigation;
 use crate::overlay::Overlay;
 use crate::painter;
@@ -69,6 +73,12 @@ const LONGEST_CLOSE: Duration = Duration::from_secs(5);
 const OPEN_DELAY_MS: u32 = 150;
 // How solid a minimized window's thumbnail is, out of 255
 const MINIMIZED_OPACITY: u8 = 110;
+// How solid a window's thumbnail is while a copy of it is being dragged, out of 255
+const DRAGGED_OPACITY: u8 = 80;
+// How far the pointer moves with the button held before a press becomes a drag
+const DRAG_DISTANCE: f32 = 6.0;
+// How much of its thumbnail's size the copy of a dragged window is
+const DRAGGED_SCALE: f32 = 0.6;
 const DEFAULT_DPI: f32 = 96.0;
 const MAX_WIDTH_SHARE: f32 = 0.92;
 const MAX_HEIGHT_SHARE: f32 = 0.88;
@@ -94,6 +104,14 @@ pub enum Command {
 
 // The switcher window's handle, for other threads to post to
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// A press of the left button that has not been released yet
+#[derive(Clone, Copy)]
+struct Press {
+    at: (i32, i32),
+    // Cleared once a drag from this press has been tried and there was nowhere to drag to
+    may_drag: bool,
+}
 
 #[derive(Default)]
 struct State {
@@ -124,6 +142,10 @@ struct State {
     closing_until: Option<Instant>,
     // The windows Alt+` is stepping through, and which of them is in front
     app_windows: Option<(Vec<HWND>, usize)>,
+    // Forgotten when the layout changes, so that a release acts only on what was pressed
+    press: Option<Press>,
+    // A second preview of the window being dragged, which follows the pointer
+    dragged: Option<Thumbnail>,
 }
 
 thread_local! {
@@ -190,6 +212,10 @@ fn obey(window: HWND, command: Command) {
     let open = unsafe { IsWindowVisible(window) }.as_bool();
     let backward = command == Command::Backward;
     let waiting = stop_waiting(window);
+    let stepping = matches!(command, Command::Forward | Command::Backward);
+    if stepping && is_dragging() {
+        return;
+    }
     match (command, waiting) {
         (Command::Forward | Command::Backward, None) if !open => wait_to_show(window, backward),
         (Command::Forward | Command::Backward, _) => {
@@ -201,6 +227,8 @@ fn obey(window: HWND, command: Command) {
         (Command::NextInApp | Command::PreviousInApp, _) if !open => {
             return switch_within_app(command == Command::PreviousInApp);
         }
+        // Letting go of Alt in the middle of a drag gives the drag up
+        (Command::Commit, _) if open && cancel_drag(window) => hide(window),
         (Command::Commit, _) if open => switch_to_selected(window),
         (Command::Commit, Some(first)) => quick_switch(first),
         (Command::Cancel, _) if open => hide(window),
@@ -358,12 +386,18 @@ fn lay_out(
             let _ = KillTimer(Some(window), PULSE_TIMER);
         }
     }
-    STATE.with_borrow_mut(|state| {
+    let was_dragging = STATE.with_borrow_mut(|state| {
         // A blink already under way carries on in step
         state.pulsing_since = pulses.then(|| state.pulsing_since.unwrap_or_else(Instant::now));
         state.thumbnails = thumbnails;
         state.arrangement = Some(arrangement);
+        state.press = None;
+        state.dragged.take().is_some()
     });
+    if was_dragging {
+        // SAFETY: this call takes no arguments
+        let _ = unsafe { ReleaseCapture() };
+    }
     // SAFETY: `window` is live, and these calls take no pointers
     unsafe {
         let _ = SetWindowPos(
@@ -529,14 +563,18 @@ fn show_thumbnails(window: HWND, tiles: &[Tile], scale: f32) -> Vec<Option<Thumb
         .iter()
         .map(|tile| {
             let area = to_pixels(shelves::thumbnail_area(tile.area), scale);
-            let opacity = if tile.state.minimized {
-                MINIMIZED_OPACITY
-            } else {
-                u8::MAX
-            };
-            Thumbnail::show(window, tile.window, area, opacity).ok()
+            Thumbnail::show(window, tile.window, area, thumbnail_opacity(tile)).ok()
         })
         .collect()
+}
+
+/// Returns how solid a tile's thumbnail is, out of 255
+fn thumbnail_opacity(tile: &Tile) -> u8 {
+    if tile.state.minimized {
+        MINIMIZED_OPACITY
+    } else {
+        u8::MAX
+    }
 }
 
 /// Acts on a key pressed while the switcher is open
@@ -545,8 +583,21 @@ fn handle_key(window: HWND, key: VIRTUAL_KEY) {
     let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
     match key {
         VK_ESCAPE => hide(window),
+        _ if is_dragging() => {}
         VK_RETURN => switch_to_selected(window),
+        VK_UP | VK_DOWN if shift => move_selected_to_desktop(window, key == VK_DOWN),
         _ => move_selection(window, key, shift),
+    }
+}
+
+/// Moves the selected window to the desktop listed below its own, or above it
+fn move_selected_to_desktop(window: HWND, below: bool) {
+    let selected = STATE.with_borrow(|state| {
+        let arrangement = state.arrangement.as_ref()?;
+        Some(arrangement.selected_tile()?.window)
+    });
+    if selected.is_some_and(|selected| desktop_moves::move_to_neighbor(selected, below)) {
+        reflow(window);
     }
 }
 
@@ -623,6 +674,267 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
     if pointed_elsewhere {
         follow_selection(window);
     }
+}
+
+/// Notes a press of the left button, then highlights what is under it
+fn press(window: HWND, position: (i32, i32)) {
+    STATE.with_borrow_mut(|state| {
+        state.press = Some(Press {
+            at: position,
+            may_drag: true,
+        });
+    });
+    if !point_at_menu(window, position) {
+        point(window, position, true);
+    }
+}
+
+/// Follows the pointer with whichever is under way: a drag, one this movement starts, the
+/// menu's highlight or the highlight of the tile under the pointer
+fn pointer_moved(window: HWND, position: (i32, i32), pressed: bool) {
+    if drag_to(window, position) || point_at_menu(window, position) {
+        return;
+    }
+    let grabbed = pressed.then(|| grabbed_tile(position)).flatten();
+    if !grabbed.is_some_and(|tile| start_drag(window, tile, position)) {
+        point(window, position, pressed);
+    }
+}
+
+/// Acts on the left button being released: drops a dragged window, picks from the menu, or
+/// clicks what is under the pointer
+fn release(window: HWND, position: (i32, i32)) {
+    let pressed = STATE.with_borrow_mut(|state| state.press.take()).is_some();
+    if !finish_drag(window) && pressed && !click_menu(window, position) {
+        click(window, position);
+    }
+}
+
+/// Returns the tile the button went down on, once the pointer has moved far enough from there
+/// for the press to count as a drag
+fn grabbed_tile(position: (i32, i32)) -> Option<usize> {
+    STATE.with_borrow(|state| {
+        let press = state.press.filter(|press| press.may_drag)?;
+        let arrangement = state.arrangement.as_ref()?;
+        let reach = DRAG_DISTANCE * arrangement.dpi / DEFAULT_DPI;
+        let (across, down) = (position.0 - press.at.0, position.1 - press.at.1);
+        let far_enough = (across.pow(2) + down.pow(2)) as f32 > reach.powi(2);
+        let on_close = close_button_under(arrangement, press.at).is_some();
+        (far_enough && !on_close)
+            .then(|| tile_under(arrangement, press.at))
+            .flatten()
+    })
+}
+
+/// Returns whether a window is being dragged
+fn is_dragging() -> bool {
+    STATE.with_borrow(|state| {
+        let arrangement = state.arrangement.as_ref();
+        arrangement.is_some_and(|arrangement| arrangement.drag.is_some())
+    })
+}
+
+/// Starts dragging a tile's window with a small copy of its thumbnail under the pointer, and
+/// returns whether there is another desktop to drag it to
+fn start_drag(window: HWND, tile: usize, position: (i32, i32)) -> bool {
+    // Asking Windows for the desktops lets other messages in, so the state is not held here
+    let destinations = desktop_moves::destinations();
+    let started = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        arrangement.start_drag(tile, destinations);
+        let anywhere_to_go = arrangement
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !drag.zones.is_empty());
+        if !anywhere_to_go {
+            arrangement.drag = None;
+            if let Some(press) = &mut state.press {
+                press.may_drag = false;
+            }
+            return None;
+        }
+        arrangement.select(tile);
+        arrangement.point_at(None, false);
+        arrangement.point_at_close(false);
+        let source = arrangement.tiles.get(tile)?;
+        if let Some(thumbnail) = state.thumbnails.get(tile).and_then(Option::as_ref) {
+            thumbnail.scale(1.0);
+            thumbnail.fade(DRAGGED_OPACITY);
+        }
+        let scale = arrangement.dpi / DEFAULT_DPI;
+        let size = shelves::thumbnail_area(source.area).scaled(DRAGGED_SCALE);
+        let copy = Thumbnail::show(window, source.window, to_pixels(size, scale), u8::MAX);
+        state.dragged = copy.ok();
+        if let Some(peek) = &mut state.peek {
+            peek.hide();
+        }
+        state.peeking = false;
+        Some(())
+    });
+    if started.is_some() {
+        // SAFETY: these calls take only a window handle, and the timer may not be running
+        unsafe {
+            SetCapture(window);
+            let _ = KillTimer(Some(window), PEEK_TIMER);
+        }
+        redraw(window);
+        drag_to(window, position);
+    }
+    started.is_some()
+}
+
+/// Moves the dragged window's copy to the pointer and highlights the desktop under it,
+/// returning whether a window is being dragged
+fn drag_to(window: HWND, position: (i32, i32)) -> bool {
+    let target_changed = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        arrangement.drag.as_ref()?;
+        if let Some(copy) = &mut state.dragged {
+            copy.center_on(position.0, position.1);
+        }
+        let scale = arrangement.dpi / DEFAULT_DPI;
+        Some(arrangement.drag_to(position.0 as f32 / scale, position.1 as f32 / scale))
+    });
+    if target_changed == Some(true) {
+        // SAFETY: this call takes only a window handle
+        let _ = unsafe { InvalidateRect(Some(window), None, true) };
+    }
+    target_changed.is_some()
+}
+
+/// Ends a drag by moving the window to the desktop it was dropped on, if it was dropped on
+/// one, returning whether a window was being dragged
+fn finish_drag(window: HWND) -> bool {
+    let target = STATE.with_borrow(|state| state.arrangement.as_ref()?.drop_target());
+    if !cancel_drag(window) {
+        return false;
+    }
+    if let Some((moved, desktop)) = target
+        && desktop_moves::move_to(moved, desktop)
+    {
+        reflow(window);
+    }
+    true
+}
+
+/// Gives up a drag, returning whether a window was being dragged
+fn cancel_drag(window: HWND) -> bool {
+    let dragging = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        let drag = arrangement.drag.take()?;
+        state.dragged = None;
+        let tile = arrangement.tiles.get(drag.tile)?;
+        if let Some(thumbnail) = state.thumbnails.get(drag.tile).and_then(Option::as_ref) {
+            thumbnail.fade(thumbnail_opacity(tile));
+        }
+        Some(())
+    });
+    if dragging.is_some() {
+        // SAFETY: this call takes no arguments
+        let _ = unsafe { ReleaseCapture() };
+        redraw(window);
+        set_pointed(window, pointer_in_window(window), false);
+    }
+    dragging.is_some()
+}
+
+/// Opens the menu for the window whose tile is at a position, closing any menu already open
+fn open_menu(window: HWND, position: (i32, i32)) {
+    if is_dragging() {
+        return;
+    }
+    let tile = STATE.with_borrow(|state| tile_under(state.arrangement.as_ref()?, position));
+    let Some(tile) = tile else {
+        close_menu(window);
+        return;
+    };
+    // Asking Windows for the desktops lets other messages in, so the state is not held here
+    let destinations = desktop_moves::destinations();
+    let can_move = !destinations.is_empty();
+    let opened = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        let scale = arrangement.dpi / DEFAULT_DPI;
+        let corner = (position.0 as f32 / scale, position.1 as f32 / scale);
+        let space = (arrangement.width, arrangement.height);
+        let can_close = !arrangement.tiles.get(tile)?.state.administrator;
+        let offered = arrangement.destinations_for(tile, destinations);
+        arrangement.menu = Menu::new(tile, corner, space, offered, can_move, can_close);
+        arrangement.menu.as_ref()?;
+        arrangement.select(tile);
+        arrangement.point_at(None, false);
+        arrangement.point_at_close(false);
+        state.peek_follows_pointer = false;
+        Some(())
+    });
+    redraw(window);
+    if opened.is_some() {
+        follow_selection(window);
+    }
+}
+
+/// Highlights the menu item under the pointer, returning whether a menu is open
+fn point_at_menu(window: HWND, position: (i32, i32)) -> bool {
+    let changed = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        let scale = arrangement.dpi / DEFAULT_DPI;
+        let menu = arrangement.menu.as_mut()?;
+        Some(menu.point_at(position.0 as f32 / scale, position.1 as f32 / scale))
+    });
+    if changed == Some(true) {
+        redraw(window);
+    }
+    changed.is_some()
+}
+
+/// Closes the menu and does what the item at a position says, returning whether a menu was
+/// open
+fn click_menu(window: HWND, position: (i32, i32)) -> bool {
+    let chosen = STATE.with_borrow_mut(|state| {
+        let arrangement = state.arrangement.as_mut()?;
+        let scale = arrangement.dpi / DEFAULT_DPI;
+        let menu = arrangement.menu.take()?;
+        let target = arrangement.tiles.get(menu.tile)?.window;
+        let action = menu.action_at(position.0 as f32 / scale, position.1 as f32 / scale);
+        Some((action, target))
+    });
+    let Some((action, target)) = chosen else {
+        return false;
+    };
+    redraw(window);
+    match action {
+        Some(Action::MoveTo(desktop)) => {
+            if desktop_moves::move_to(target, desktop) {
+                reflow(window);
+            }
+        }
+        Some(Action::MoveToNew) => {
+            if desktop_moves::move_to_new(target) {
+                reflow(window);
+            }
+        }
+        Some(Action::Close) => close_window(window, target),
+        None => {}
+    }
+    true
+}
+
+/// Closes the menu, if one is open
+fn close_menu(window: HWND) {
+    let closed = STATE.with_borrow_mut(|state| state.arrangement.as_mut()?.menu.take());
+    if closed.is_some() {
+        redraw(window);
+    }
+}
+
+/// Draws the switcher again, along with what sits on top of its thumbnails
+fn redraw(window: HWND) {
+    STATE.with_borrow_mut(|state| {
+        if let (Some(overlay), Some(arrangement)) = (&mut state.overlay, &state.arrangement) {
+            overlay.redraw(|canvas| painter::paint_overlay(canvas, arrangement));
+        }
+    });
+    // SAFETY: this call takes only a window handle
+    let _ = unsafe { InvalidateRect(Some(window), None, true) };
 }
 
 /// Closes the window whose close button the button was released on, or else switches to the
@@ -733,7 +1045,11 @@ fn hide(window: HWND) {
         state.pulsing_since = None;
         state.thumbnails.clear();
         state.arrangement = None;
+        state.press = None;
+        state.dragged = None;
     });
+    // SAFETY: this call takes no arguments, and does nothing unless a drag was under way
+    let _ = unsafe { ReleaseCapture() };
 }
 
 /// Returns the usable area and DPI of the monitor the mouse pointer is on
@@ -802,12 +1118,18 @@ unsafe extern "system" fn window_proc(
         WM_KEYDOWN | WM_SYSKEYDOWN => handle_key(window, VIRTUAL_KEY(wparam.0 as u16)),
         // Left to Windows, these would open the window menu or beep
         WM_SYSKEYUP | WM_SYSCHAR => {}
-        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN => press(window, pointer_position(lparam)),
+        WM_MOUSEMOVE => {
             let pressed = wparam.0 & LEFT_BUTTON_HELD != 0;
-            point(window, pointer_position(lparam), pressed);
+            pointer_moved(window, pointer_position(lparam), pressed);
         }
         WM_MOUSELEAVE => set_pointed(window, None, false),
-        WM_LBUTTONUP => click(window, pointer_position(lparam)),
+        WM_LBUTTONUP => release(window, pointer_position(lparam)),
+        WM_RBUTTONUP => open_menu(window, pointer_position(lparam)),
+        // Another window taking the pointer ends a drag
+        WM_CAPTURECHANGED => {
+            cancel_drag(window);
+        }
         // A switcher left open behind another window would be easy to lose
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),

@@ -181,6 +181,7 @@ dependencies = [
  "ico",
  "tiny-skia",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 

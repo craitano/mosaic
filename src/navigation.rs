@@ -85,6 +85,7 @@ mod tests {
         Tile {
             window: HWND::default(),
             group,
+            section: 0,
             area: Rect::new(x, y, 100.0, 80.0),
             title: String::new(),
             last_active: None,

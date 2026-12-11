@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect,
+    MONITORINFO, MonitorFromPoint, ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE,
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -377,6 +377,8 @@ fn lay_out(
         );
         // The window keeps its last drawing when its size is unchanged
         let _ = InvalidateRect(Some(window), None, true);
+        // Drawn now, not when Windows next gets around to it, which is several milliseconds on
+        let _ = UpdateWindow(window);
     }
     STATE.with_borrow_mut(|state| {
         if let (Some(overlay), Some(arrangement)) = (&mut state.overlay, &state.arrangement) {
@@ -689,14 +691,21 @@ fn to_pixels(area: Rect, scale: f32) -> RECT {
 /// Draws the switcher's contents
 fn paint(window: HWND) {
     STATE.with_borrow_mut(|state| {
-        if state.canvas.is_none() {
-            state.canvas = Canvas::new(window).ok();
-        }
-        let (Some(canvas), Some(arrangement)) = (&state.canvas, &state.arrangement) else {
+        let Some(arrangement) = &state.arrangement else {
             return;
         };
-        if painter::paint(canvas, arrangement).is_err() {
-            // Dropping the canvas makes the next paint start with a fresh one
+        // Drawing fails once the graphics device is lost, as after sleep or a driver update, and
+        // works again on a fresh canvas
+        for _attempt in 0..2 {
+            if state.canvas.is_none() {
+                state.canvas = Canvas::new(window).ok();
+            }
+            let Some(canvas) = &state.canvas else {
+                return;
+            };
+            if painter::paint(canvas, arrangement).is_ok() {
+                return;
+            }
             state.canvas = None;
         }
     });
@@ -802,6 +811,8 @@ unsafe extern "system" fn window_proc(
         // A switcher left open behind another window would be easy to lose
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),
+        // The monitor the switcher was laid out for may have changed or gone
+        WM_DISPLAYCHANGE => hide(window),
         _ if message == attention::report_message() => {
             attention::note(wparam.0 as u32, HWND(lparam.0 as *mut c_void));
         }

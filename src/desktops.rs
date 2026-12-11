@@ -13,6 +13,7 @@ use crate::registry;
 const DESKTOPS_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 const UNKNOWN_DESKTOP: &str = "Other desktop";
+const CURRENT_DESKTOP: &str = "This desktop";
 
 /// A virtual desktop other than the current one
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,10 +25,22 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    /// Returns the identifier Windows knows the desktop by
+    pub fn id(&self) -> GUID {
+        GUID::from_u128(self.id)
+    }
+
     /// Returns a value that sorts desktops into Task View's order, with unplaced ones last
     pub fn order(&self) -> (usize, u128) {
         (self.position.unwrap_or(usize::MAX), self.id)
     }
+}
+
+/// A desktop a window can be moved to
+#[derive(Clone, Debug, PartialEq)]
+pub struct Destination {
+    pub id: GUID,
+    pub name: String,
 }
 
 pub struct Desktops {
@@ -81,6 +94,31 @@ impl Desktops {
         Some(sharing.collect())
     }
 
+    /// Returns the desktop listed after a window's own in the switcher, or before it, given the
+    /// desktop being shown
+    pub fn neighbor_of(&self, window: HWND, current: GUID, after: bool) -> Option<GUID> {
+        // SAFETY: the manager is a live COM object, and stale handles simply fail
+        let own = unsafe { self.manager.GetWindowDesktopId(window) }.ok()?;
+        neighbor(&self.order, current, own, after)
+    }
+
+    /// Returns every desktop as the switcher lists them, given the desktop being shown
+    pub fn listed(&self, current: GUID) -> Vec<Destination> {
+        let named = |id: GUID| {
+            let position = self.order.iter().position(|&other| other == id);
+            match id == current {
+                true => CURRENT_DESKTOP.to_string(),
+                false => stored_name(id).unwrap_or_else(|| generic_name(position)),
+            }
+        };
+        let ids = listed_ids(&self.order, current).into_iter();
+        ids.map(|id| Destination {
+            id,
+            name: named(id),
+        })
+        .collect()
+    }
+
     /// Returns the identifier of the desktop a window is on, or nothing if that is the current
     /// one
     fn other_desktop_id(&self, window: HWND) -> Option<GUID> {
@@ -90,6 +128,25 @@ impl Desktops {
         // SAFETY: the manager is a live COM object, and stale handles simply fail
         unsafe { self.manager.GetWindowDesktopId(window) }.ok()
     }
+}
+
+/// Returns the desktops in the order the switcher lists them: the current one first, then the
+/// rest in Task View's order
+fn listed_ids(order: &[GUID], current: GUID) -> Vec<GUID> {
+    let others = order.iter().copied().filter(|&id| id != current);
+    std::iter::once(current).chain(others).collect()
+}
+
+/// Returns the desktop listed after `own` in the switcher, or before it
+fn neighbor(order: &[GUID], current: GUID, own: GUID, after: bool) -> Option<GUID> {
+    let listed = listed_ids(order, current);
+    let place = listed.iter().position(|&id| id == own)?;
+    let target = if after {
+        place + 1
+    } else {
+        place.checked_sub(1)?
+    };
+    listed.get(target).copied()
 }
 
 /// Returns the name Task View shows for a desktop that has not been given one
@@ -140,6 +197,24 @@ mod tests {
             format!("{:?}", ids[0]),
             "7A80384A-A241-4395-8314-2089EBBFE7B6"
         );
+    }
+
+    #[test]
+    fn neighbors_follow_the_switcher_with_the_current_desktop_first() {
+        let [first, second, third] = [1, 2, 3].map(GUID::from_u128);
+        let order = [first, second, third];
+        assert_eq!(neighbor(&order, second, second, true), Some(first));
+        assert_eq!(neighbor(&order, second, first, true), Some(third));
+        assert_eq!(neighbor(&order, second, first, false), Some(second));
+        assert_eq!(neighbor(&order, second, second, false), None);
+        assert_eq!(neighbor(&order, second, third, true), None);
+    }
+
+    #[test]
+    fn a_desktop_missing_from_the_stored_order_has_no_neighbors() {
+        let [first, second, unknown] = [1, 2, 9].map(GUID::from_u128);
+        assert_eq!(neighbor(&[first, second], first, unknown, true), None);
+        assert_eq!(neighbor(&[], first, first, true), None);
     }
 
     #[test]

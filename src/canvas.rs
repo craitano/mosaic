@@ -70,6 +70,7 @@ pub enum Font {
     BarTitle,
     Symbol,
     SolidSymbol,
+    MenuItem,
 }
 
 /// What a canvas draws on
@@ -87,7 +88,7 @@ pub struct Canvas {
     text_factory: IDWriteFactory,
     images: IWICImagingFactory,
     // One format for each `Font`, in the order they are declared
-    formats: [IDWriteTextFormat; 6],
+    formats: [IDWriteTextFormat; 7],
 }
 
 impl Canvas {
@@ -160,6 +161,7 @@ impl Canvas {
             text_format(&text_factory, TEXT, normal, BAR_TITLE_SIZE)?,
             text_format(&text_factory, SYMBOLS, normal, SYMBOL_SIZE)?,
             text_format(&text_factory, SOLID_SYMBOLS, normal, SYMBOL_SIZE)?,
+            text_format(&text_factory, TEXT, normal, BAR_TITLE_SIZE)?,
         ];
         // SAFETY: the formats are live, and these calls take no pointers
         unsafe {

@@ -1,28 +1,34 @@
-//! Reads and writes the current user's registry settings
+//! Reads the registry, and writes the current user's settings in it
 
 use std::ffi::c_void;
 
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::core::{HSTRING, PCWSTR, Result};
 
-/// Reads a value stored as raw bytes
+/// Reads one of the current user's values stored as raw bytes
 pub fn read_bytes(key: &str, setting: PCWSTR) -> Option<Vec<u8>> {
-    read_value(key, setting, RRF_RT_REG_BINARY)
+    read_value(HKEY_CURRENT_USER, key, setting, RRF_RT_REG_BINARY)
 }
 
-/// Reads a value stored as text
+/// Reads one of the current user's values stored as text
 pub fn read_text(key: &str, setting: PCWSTR) -> Option<String> {
-    let bytes = read_value(key, setting, RRF_RT_REG_SZ)?;
-    let (units, _) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = units
-        .iter()
-        .map(|&unit| u16::from_le_bytes(unit))
-        .take_while(|&unit| unit != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
+    let bytes = read_value(HKEY_CURRENT_USER, key, setting, RRF_RT_REG_SZ)?;
+    Some(text_from(&bytes))
+}
+
+/// Reads one of the whole PC's values stored as text
+pub fn read_machine_text(key: &str, setting: PCWSTR) -> Option<String> {
+    let bytes = read_value(HKEY_LOCAL_MACHINE, key, setting, RRF_RT_REG_SZ)?;
+    Some(text_from(&bytes))
+}
+
+/// Reads one of the whole PC's values stored as a number
+pub fn read_machine_number(key: &str, setting: PCWSTR) -> Option<u32> {
+    let bytes = read_value(HKEY_LOCAL_MACHINE, key, setting, RRF_RT_REG_DWORD)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// Stores a value as text, creating its key if needed
@@ -51,29 +57,32 @@ pub fn delete_value(key: &str, setting: PCWSTR) {
     let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, setting) };
 }
 
-/// Reads a value of the given kind
-fn read_value(key: &str, setting: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+/// Decodes text as the registry stores it, up to its closing zero
+fn text_from(bytes: &[u8]) -> String {
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Reads a value of the given kind from under `root`
+fn read_value(root: HKEY, key: &str, setting: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
     let key = HSTRING::from(key);
     let mut size = 0u32;
     // SAFETY: `size` outlives the call, and with no buffer only the size is written
     unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            setting,
-            kind,
-            None,
-            None,
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
+        RegGetValueW(root, &key, setting, kind, None, None, Some(&mut size))
+            .ok()
+            .ok()?;
     }
     let mut value = vec![0u8; size as usize];
     // SAFETY: `value` and `size` outlive the call, and `size` matches the buffer
     unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &key,
             setting,
             kind,

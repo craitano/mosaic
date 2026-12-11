@@ -2,8 +2,9 @@
 
 use windows::core::Result;
 
-use crate::arrange::{self, Arrangement, Label, PRESSED_SCALE, TextStyle, Tile};
+use crate::arrange::{self, Arrangement, Drag, DropZone, Label, PRESSED_SCALE, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
+use crate::menu::{self, Action, Menu};
 use crate::monitors::MonitorIcon;
 use crate::palette::{Color, Palette};
 use crate::shelves::{self, Rect};
@@ -29,6 +30,12 @@ const SHIELD_WIDTH: f32 = 10.0;
 const SHIELD_HEIGHT: f32 = 12.0;
 const BAR_STATE_GAP: f32 = 16.0;
 const SECTION_LINE_GAP: f32 = 10.0;
+const MENU_ITEM_RADIUS: f32 = 5.0;
+const MENU_TEXT_INSET: f32 = 10.0;
+// How strongly the place a dragged window would be dropped is tinted
+const DROP_TINT: f32 = 0.14;
+const MOVE_TO: &str = "Move to ";
+const EMPTY: &str = " \u{B7} empty";
 // How much of the wants-attention background stays while its outline is hidden
 const DIMMED_ATTENTION: f32 = 0.4;
 // A glyph in the Segoe Fluent Icons font
@@ -59,8 +66,59 @@ pub fn paint_overlay(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
             }
         }
         draw_close_button(canvas, arrangement);
+        if let Some(menu) = &arrangement.menu {
+            draw_menu(canvas, menu, arrangement.palette);
+        }
         Ok(())
     })
+}
+
+/// Draws the menu for a window: the desktops it can move to, then closing it
+fn draw_menu(canvas: &Canvas, menu: &Menu, palette: Palette) {
+    canvas.fill(menu.area, GROUP_RADIUS, palette.menu);
+    canvas.outline(menu.area, GROUP_RADIUS, RING_WIDTH, palette.divider);
+    if let Some(heading) = menu.heading {
+        let area = inset(heading, MENU_TEXT_INSET);
+        canvas.text(menu::HEADING, Font::Caption, area, palette.secondary_text);
+    }
+    if let Some(separator) = menu.separator {
+        canvas.fill(centered(separator, 1.0), 0.0, palette.divider);
+    }
+    for (index, item) in menu.items.iter().enumerate() {
+        if menu.hovered == Some(index) {
+            canvas.fill(item.area, MENU_ITEM_RADIUS, palette.hover);
+        }
+        let color = match item.action {
+            Action::MoveTo(_) | Action::MoveToNew => palette.text,
+            Action::Close => palette.close_item,
+        };
+        let area = inset(item.area, MENU_TEXT_INSET);
+        canvas.text(&item.label, Font::MenuItem, area, color);
+    }
+}
+
+/// Draws the desktops that have no windows as places to drop a dragged window
+fn draw_strips(canvas: &Canvas, drag: &Drag, palette: Palette) {
+    let strips = drag.zones.iter().enumerate();
+    for (index, zone) in strips.filter(|(_, zone)| zone.is_strip) {
+        let text_area = inset(zone.area, MENU_TEXT_INSET);
+        if drag.target == Some(index) {
+            canvas.fill(zone.area, GROUP_RADIUS, palette.selection.faded(DROP_TINT));
+            canvas.outline(zone.area, GROUP_RADIUS, SELECTION_WIDTH, palette.selection);
+            let text = format!("{MOVE_TO}{}", zone.name);
+            canvas.text(&text, Font::GroupName, text_area, palette.selection);
+        } else {
+            canvas.outline(zone.area, GROUP_RADIUS, RING_WIDTH, palette.divider);
+            let text = format!("{}{EMPTY}", zone.name);
+            canvas.text(&text, Font::GroupName, text_area, palette.secondary_text);
+        }
+    }
+}
+
+/// Returns the section a dragged window is over, if it is over one
+fn targeted_section(arrangement: &Arrangement) -> Option<&DropZone> {
+    let drag = arrangement.drag.as_ref()?;
+    drag.zones.get(drag.target?).filter(|zone| !zone.is_strip)
 }
 
 /// Returns where a tile's close button goes, in the top right corner of its thumbnail, or
@@ -157,11 +215,16 @@ fn draw_monitor_badge(canvas: &Canvas, icon: &MonitorIcon, thumbnail: Rect) {
 /// Draws everything in an arrangement, back to front
 fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     let palette = arrangement.palette;
+    let target = targeted_section(arrangement);
+    if let Some(zone) = target {
+        canvas.fill(zone.area, GROUP_RADIUS, palette.selection.faded(DROP_TINT));
+    }
     for &group in &arrangement.groups {
         canvas.fill(group, GROUP_RADIUS, palette.group_background);
     }
-    for label in &arrangement.labels {
-        write(canvas, label, palette)?;
+    for (index, label) in arrangement.labels.iter().enumerate() {
+        let moving_here = target.is_some_and(|zone| zone.label == Some(index));
+        write(canvas, label, palette, moving_here)?;
     }
     for icon in &arrangement.icons {
         canvas.icon(&icon.image, icon.area)?;
@@ -215,14 +278,21 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     if let Some(tile) = arrangement.selected_tile() {
         canvas.outline(tile.area, TILE_RADIUS, SELECTION_WIDTH, palette.selection);
     }
-    if let Some(mut bar) = arrangement.bar() {
+    if let Some(zone) = target {
+        canvas.outline(zone.area, GROUP_RADIUS, SELECTION_WIDTH, palette.selection);
+    }
+    let strips = arrangement.drag.as_ref();
+    if let Some(drag) = strips.filter(|drag| drag.zones.iter().any(|zone| zone.is_strip)) {
+        // While dragging, desktops with no windows take the bar's place
+        draw_strips(canvas, drag, palette);
+    } else if let Some(mut bar) = arrangement.bar() {
         canvas.fill(bar.divider, 0.0, palette.divider);
         if let Some(state) = &bar.state {
             let width = canvas.text_width(state, Font::GroupName)?;
             let area = arrange::take_right(&mut bar.title.area, width, BAR_STATE_GAP);
             canvas.text(state, Font::GroupName, area, palette.secondary_text);
         }
-        write(canvas, &bar.title, palette)?;
+        write(canvas, &bar.title, palette, false)?;
         if let Some(icon) = &bar.icon {
             canvas.icon(&icon.image, icon.area)?;
         }
@@ -230,15 +300,23 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     Ok(())
 }
 
-/// Draws a label, with a ring around group numbers and a line running on from section names
-fn write(canvas: &Canvas, label: &Label, palette: Palette) -> Result<()> {
+/// Draws a label, with a ring around group numbers and a line running on from section names,
+/// and a section's name in the selection color while a dragged window is over it
+fn write(canvas: &Canvas, label: &Label, palette: Palette, moving_here: bool) -> Result<()> {
     let (font, color) = match label.style {
         TextStyle::Section => {
+            let (text, color, line_color) = if moving_here {
+                let text = format!("{MOVE_TO}{}", label.text);
+                (text, palette.selection, palette.selection)
+            } else {
+                (label.text.clone(), palette.secondary_text, palette.divider)
+            };
             let mut line = label.area;
-            let width = canvas.text_width(&label.text, Font::GroupName)?;
+            let width = canvas.text_width(&text, Font::GroupName)?;
             arrange::take_left(&mut line, width, SECTION_LINE_GAP);
-            canvas.fill(centered(line, 1.0), 0.0, palette.divider);
-            (Font::GroupName, palette.secondary_text)
+            canvas.fill(centered(line, 1.0), 0.0, line_color);
+            canvas.text(&text, Font::GroupName, label.area, color);
+            return Ok(());
         }
         TextStyle::GroupName => (Font::GroupName, palette.text),
         TextStyle::BarTitle => (Font::BarTitle, palette.text),
@@ -288,6 +366,15 @@ fn draw_monitor_icon(canvas: &Canvas, icon: &MonitorIcon, area: Rect, palette: P
     }
 }
 
+/// Returns an area narrowed by this much on each side
+fn inset(area: Rect, amount: f32) -> Rect {
+    Rect {
+        x: area.x + amount,
+        width: area.width - amount * 2.0,
+        ..area
+    }
+}
+
 /// Returns a slot shrunk to this height and centered vertically
 fn centered(slot: Rect, height: f32) -> Rect {
     Rect {
@@ -308,6 +395,7 @@ mod tests {
         Tile {
             window: HWND::default(),
             group: 0,
+            section: 0,
             area: Rect::new(0.0, 0.0, width, height),
             title: String::new(),
             last_active: None,

@@ -84,6 +84,11 @@ pub fn move_to(window: HWND, desktop: GUID) -> bool {
     DesktopMover::connect().is_some_and(|mover| mover.move_window(window, desktop).is_ok())
 }
 
+/// Shows another desktop, and returns whether it did
+pub fn switch_to(desktop: GUID) -> bool {
+    DesktopMover::connect().is_some_and(|mover| mover.switch_to(desktop).is_ok())
+}
+
 /// Moves a window to a new desktop made for it, and returns whether it moved
 pub fn move_to_new(window: HWND) -> bool {
     DesktopMover::connect().is_some_and(|mover| mover.move_to_new(window).is_ok())
@@ -131,6 +136,13 @@ impl DesktopMover {
     fn move_window(&self, window: HWND, desktop: GUID) -> Result<()> {
         let desktop = self.desktop(desktop)?;
         self.move_view(&self.view(window)?, &desktop)
+    }
+
+    /// Shows the desktop with the given identifier
+    fn switch_to(&self, desktop: GUID) -> Result<()> {
+        let desktop = self.desktop(desktop)?;
+        // SAFETY: the desktop stays alive for the call, which only borrows it
+        unsafe { self.manager.switch_desktop(desktop.as_raw()).ok() }
     }
 
     /// Makes a new desktop after the others and moves a window to it

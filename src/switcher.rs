@@ -352,6 +352,20 @@ fn reflow(window: HWND) {
     set_pointed(window, pointer_in_window(window), false);
 }
 
+/// Lays the switcher out again after the displays changed, since the monitor it was laid out
+/// for may have changed or gone. A game leaving full screen as the switcher opens does this
+fn refit(window: HWND) {
+    // SAFETY: this call takes only a window handle
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
+        return;
+    }
+    let Some(monitor) = pointer_monitor() else {
+        return hide(window);
+    };
+    STATE.with_borrow_mut(|state| state.monitor = Some(monitor));
+    reflow(window);
+}
+
 /// Arranges the apps' windows for a monitor, given as its usable area and DPI, then sizes the
 /// switcher to fit and shows it with their thumbnails
 fn lay_out(
@@ -366,7 +380,8 @@ fn lay_out(
 
     let scale = dpi / DEFAULT_DPI;
     let (max_width, max_height) = available_space(work_area, scale);
-    let mut arrangement = arrange::arrange(apps, max_width, max_height, theme, dpi);
+    let desktops = desktop_moves::destinations();
+    let mut arrangement = arrange::arrange(apps, &desktops, max_width, max_height, theme, dpi);
     select(&mut arrangement);
     let area = centered_rect(
         work_area,
@@ -650,6 +665,8 @@ fn set_pointed(window: HWND, position: Option<(i32, i32)>, pressed: bool) {
         let released = arrangement.pressed_tile();
         // A press on the close button is not a press on the tile
         let moved = arrangement.point_at(tile, pressed && !on_close);
+        let strip = position.and_then(|position| strip_under(arrangement, position));
+        let moved = arrangement.point_at_strip(strip) || moved;
         let changed = arrangement.point_at_close(on_close) || moved;
         let held = arrangement.pressed_tile();
         if released != held {
@@ -938,8 +955,21 @@ fn redraw(window: HWND) {
 }
 
 /// Closes the window whose close button the button was released on, or else switches to the
-/// window whose tile it was released on
+/// window whose tile or the desktop whose strip it was released on
 fn click(window: HWND, position: (i32, i32)) {
+    let strip = STATE.with_borrow(|state| {
+        let arrangement = state.arrangement.as_ref()?;
+        let strip = arrangement
+            .strips
+            .get(strip_under(arrangement, position)?)?;
+        Some(strip.desktop)
+    });
+    if let Some(desktop) = strip {
+        hide(window);
+        // Asking Windows to switch lets other messages in, so the state is not held here
+        desktop_moves::switch_to(desktop);
+        return;
+    }
     let hit = STATE.with_borrow_mut(|state| {
         let arrangement = state.arrangement.as_mut()?;
         if let Some(tile) = close_button_under(arrangement, position) {
@@ -959,6 +989,12 @@ fn click(window: HWND, position: (i32, i32)) {
 fn tile_under(arrangement: &Arrangement, (x, y): (i32, i32)) -> Option<usize> {
     let scale = arrangement.dpi / DEFAULT_DPI;
     arrangement.tile_at(x as f32 / scale, y as f32 / scale)
+}
+
+/// Returns the strip at a position given in the monitor's pixels
+fn strip_under(arrangement: &Arrangement, (x, y): (i32, i32)) -> Option<usize> {
+    let scale = arrangement.dpi / DEFAULT_DPI;
+    arrangement.strip_at(x as f32 / scale, y as f32 / scale)
 }
 
 /// Reads the pointer position packed into a mouse message's lParam
@@ -1133,8 +1169,7 @@ unsafe extern "system" fn window_proc(
         // A switcher left open behind another window would be easy to lose
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(window),
         WM_CLOSE => hide(window),
-        // The monitor the switcher was laid out for may have changed or gone
-        WM_DISPLAYCHANGE => hide(window),
+        WM_DISPLAYCHANGE => refit(window),
         _ if message == attention::report_message() => {
             attention::note(wparam.0 as u32, HWND(lparam.0 as *mut c_void));
         }

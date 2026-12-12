@@ -38,6 +38,9 @@ const SECTION_MARGIN: f32 = 4.0;
 // How far a highlighted section stays from the switcher's sides, which is left of its label
 const SECTION_SIDE_INSET: f32 = 4.0;
 const STRIP_GAP: f32 = 8.0;
+const STRIP_HEIGHT: f32 = 32.0;
+const STRIP_ROW_GAP: f32 = 10.0;
+const SWITCH_TO: &str = "Switch to ";
 
 pub struct Tile {
     pub window: HWND,
@@ -87,14 +90,23 @@ struct Section {
     label: Option<usize>,
 }
 
-/// Somewhere a dragged window can be dropped to move it to a desktop
-pub struct DropZone {
+/// A desktop with no section of its own, shown under the groups as a place to switch to or
+/// drop a dragged window on
+pub struct Strip {
     pub desktop: GUID,
     pub name: String,
     pub area: Rect,
+    /// Whether the desktop is known to have no windows
+    pub known_empty: bool,
+}
+
+/// Somewhere a dragged window can be dropped to move it to a desktop
+pub struct DropZone {
+    pub desktop: GUID,
+    pub area: Rect,
     /// Which of the labels names it, if one does
     pub label: Option<usize>,
-    /// Whether the desktop has no windows, so that it is shown only while dragging
+    /// Whether it is a strip, not a section
     pub is_strip: bool,
 }
 
@@ -125,6 +137,8 @@ pub struct Arrangement {
     pub attention_strength: f32,
     pub drag: Option<Drag>,
     pub menu: Option<Menu>,
+    pub strips: Vec<Strip>,
+    pub hovered_strip: Option<usize>,
     sections: Vec<Section>,
     bar_area: Rect,
 }
@@ -151,6 +165,19 @@ impl Arrangement {
         let changed = self.close_hovered != on_close;
         self.close_hovered = on_close;
         changed
+    }
+
+    /// Records which strip the pointer is over, returning whether that changed
+    pub fn point_at_strip(&mut self, strip: Option<usize>) -> bool {
+        let changed = self.hovered_strip != strip;
+        self.hovered_strip = strip;
+        changed
+    }
+
+    /// Returns the strip at a point
+    pub fn strip_at(&self, x: f32, y: f32) -> Option<usize> {
+        let mut strips = self.strips.iter();
+        strips.position(|strip| strip.area.contains_point(x, y))
     }
 
     /// Returns the tile the button is being held on
@@ -194,31 +221,26 @@ impl Arrangement {
             return;
         };
         let offered = destinations.into_iter().enumerate();
-        let mut zones: Vec<DropZone> = offered
+        let zones = offered
             .filter_map(|(index, destination)| {
                 let section = self.section_of(index, &destination);
+                if section == Some(own) {
+                    return None;
+                }
                 let shown = section.and_then(|section| self.sections.get(section));
-                (section != Some(own)).then(|| DropZone {
+                let mut strips = self.strips.iter();
+                let strip = strips.find(|strip| strip.desktop == destination.id);
+                Some(DropZone {
                     desktop: destination.id,
-                    name: destination.name,
-                    area: shown.map_or(self.bar_area, |section| section.area),
+                    area: shown
+                        .map(|section| section.area)
+                        .or(strip.map(|strip| strip.area))?,
                     label: shown.and_then(|section| section.label),
                     is_strip: shown.is_none(),
                 })
             })
             .collect();
-        // Desktops with no windows have no section to drop on, so they share the bar's space
-        let strips = zones.iter().filter(|zone| zone.is_strip).count() as f32;
-        let width = (self.bar_area.width - STRIP_GAP * (strips - 1.0)) / strips;
-        let empty = zones.iter_mut().filter(|zone| zone.is_strip);
-        for (place, zone) in empty.enumerate() {
-            zone.area = Rect {
-                x: self.bar_area.x + place as f32 * (width + STRIP_GAP),
-                y: self.bar_area.y + BAR_PADDING,
-                width,
-                height: self.bar_area.height - BAR_PADDING,
-            };
-        }
+        self.hovered_strip = None;
         self.drag = Some(Drag {
             tile,
             zones,
@@ -274,7 +296,8 @@ impl Arrangement {
     }
 
     /// Lays out the bar under the groups for the selected window: a dividing line, then the
-    /// app's icon and the full title
+    /// app's icon and the full title. While the pointer is on a strip, the bar says what
+    /// clicking it does
     pub fn bar(&self) -> Option<Bar> {
         let tile = self.selected_tile()?;
         let area = self.bar_area;
@@ -283,15 +306,29 @@ impl Arrangement {
             height: area.height - BAR_PADDING,
             ..area
         };
+        let divider = Rect {
+            height: 1.0,
+            ..area
+        };
+        let strip = self.hovered_strip.and_then(|strip| self.strips.get(strip));
+        if let Some(strip) = strip {
+            return Some(Bar {
+                divider,
+                icon: None,
+                title: Label {
+                    text: format!("{SWITCH_TO}{}", strip.name),
+                    area: content,
+                    style: TextStyle::BarTitle,
+                },
+                state: None,
+            });
+        }
         let icon = tile.icon.clone().map(|image| Icon {
             image,
             area: centered_square(take_left(&mut content, BAR_ICON_SIZE, BAR_ICON_GAP)),
         });
         Some(Bar {
-            divider: Rect {
-                height: 1.0,
-                ..area
-            },
+            divider,
             icon,
             title: Label {
                 text: tile.title.clone(),
@@ -304,15 +341,24 @@ impl Arrangement {
 }
 
 /// Arranges the apps' windows to fit in a space, in device-independent pixels, with the first
-/// window selected
+/// window selected. The desktops are the ones windows can be moved to, current one first, and
+/// those with no windows shown get a strip
 pub fn arrange(
     apps: &[App],
+    desktops: &[Destination],
     max_width: f32,
     max_height: f32,
     theme: Theme,
     dpi: f32,
 ) -> Arrangement {
     let sections = sections(apps);
+    let settings = Settings::load();
+    let without_section = without_section(desktops, &sections);
+    let strip_row = if without_section.is_empty() {
+        0.0
+    } else {
+        STRIP_HEIGHT + STRIP_ROW_GAP
+    };
     let window_counts: Vec<Vec<usize>> = sections
         .iter()
         .map(|section| section.iter().map(|app| app.windows.len()).collect())
@@ -320,11 +366,10 @@ pub fn arrange(
     let layout = shelves::layout(
         &window_counts,
         max_width - PADDING * 2.0,
-        max_height - PADDING * 2.0 - BOTTOM_BAR_HEIGHT,
+        max_height - PADDING * 2.0 - strip_row - BOTTOM_BAR_HEIGHT,
     );
     let mut palette = Palette::default_for(theme);
-    let chosen_accent = Settings::load().accent;
-    if let Some(accent) = chosen_accent.or_else(theme::accent_color) {
+    if let Some(accent) = settings.accent.or_else(theme::accent_color) {
         palette.selection = accent;
     }
     let mut groups: Vec<(&Group, &App)> = layout.groups.iter().zip(apps).collect();
@@ -373,10 +418,12 @@ pub fn arrange(
             label: label_area.map(|_| labels.len() - 1),
         });
     }
-    let bar_top = PADDING + layout.height + BAR_GAP;
+    let strips_top = PADDING + layout.height + STRIP_ROW_GAP;
+    let strip_row_area = Rect::new(PADDING, strips_top, layout.width, STRIP_HEIGHT);
+    let bar_top = PADDING + layout.height + strip_row + BAR_GAP;
     Arrangement {
         width: layout.width + PADDING * 2.0,
-        height: layout.height + PADDING * 2.0 + BOTTOM_BAR_HEIGHT,
+        height: layout.height + PADDING * 2.0 + strip_row + BOTTOM_BAR_HEIGHT,
         palette,
         dpi,
         groups: groups.iter().map(|(group, _)| place(group.area)).collect(),
@@ -391,6 +438,13 @@ pub fn arrange(
         attention_strength: 1.0,
         drag: None,
         menu: None,
+        // Other desktops' windows may be left out, so their desktops are not known to be empty
+        strips: strips(
+            &without_section,
+            strip_row_area,
+            !settings.current_desktop_only,
+        ),
+        hovered_strip: None,
         sections: placed_sections,
         bar_area: Rect::new(PADDING, bar_top, layout.width, BOTTOM_BAR_HEIGHT - BAR_GAP),
     }
@@ -399,6 +453,43 @@ pub fn arrange(
 /// Splits apps into runs that share a desktop, which are the sections of the switcher
 fn sections(apps: &[App]) -> Vec<&[App]> {
     apps.chunk_by(|a, b| a.desktop == b.desktop).collect()
+}
+
+/// Returns the desktops that none of the sections show, given the desktops with the current
+/// one first
+fn without_section<'a>(desktops: &'a [Destination], sections: &[&[App]]) -> Vec<&'a Destination> {
+    let shown: Vec<Option<GUID>> = sections
+        .iter()
+        .map(|section| {
+            let desktop = section.first().and_then(|app| app.desktop.as_ref());
+            desktop.map(Desktop::id)
+        })
+        .collect();
+    let listed = desktops.iter().enumerate();
+    listed
+        // The current desktop's section records no desktop
+        .filter(|(index, desktop)| !shown.contains(&(*index > 0).then_some(desktop.id)))
+        .map(|(_, desktop)| desktop)
+        .collect()
+}
+
+/// Lays out a strip for each desktop, sharing a row equally
+fn strips(desktops: &[&Destination], row: Rect, known_empty: bool) -> Vec<Strip> {
+    let count = desktops.len() as f32;
+    let width = (row.width - STRIP_GAP * (count - 1.0)) / count;
+    let placed = desktops.iter().enumerate();
+    placed
+        .map(|(place, desktop)| Strip {
+            desktop: desktop.id,
+            name: desktop.name.clone(),
+            area: Rect {
+                x: row.x + place as f32 * (width + STRIP_GAP),
+                width,
+                ..row
+            },
+            known_empty,
+        })
+        .collect()
 }
 
 /// Lists every window's tile in the order the selection steps through them
@@ -513,13 +604,13 @@ mod tests {
             ..app(windows)
         };
         let apps = [playing(1), playing(3), app(2)];
-        let arrangement = arrange(&apps, 1200.0, 700.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&apps, &[], 1200.0, 700.0, Theme::Dark, 96.0);
         assert_eq!(arrangement.speakers.len(), 2);
     }
 
     #[test]
     fn an_arrangement_fits_its_space_and_selects_the_first_window() {
-        let arrangement = arrange(&[app(3), app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&[app(3), app(1)], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         assert!(arrangement.width <= 1200.0 && arrangement.height <= 700.0);
         assert_eq!(arrangement.tiles.len(), 4);
         assert_eq!(arrangement.selected, 0);
@@ -528,13 +619,13 @@ mod tests {
 
     #[test]
     fn no_windows_leave_nothing_selected() {
-        let arrangement = arrange(&[], 1200.0, 700.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&[], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         assert!(arrangement.selected_tile().is_none() && arrangement.bar().is_none());
     }
 
     #[test]
     fn a_point_finds_the_tile_under_it() {
-        let arrangement = arrange(&[app(2), app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&[app(2), app(1)], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         let second = arrangement.tiles[1].area;
         let inside = (second.x + second.width / 2.0, second.bottom() - 1.0);
         assert_eq!(arrangement.tile_at(inside.0, inside.1), Some(1));
@@ -549,7 +640,7 @@ mod tests {
 
     #[test]
     fn pointing_reports_only_real_changes() {
-        let mut arrangement = arrange(&[app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let mut arrangement = arrange(&[app(2)], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         assert!(arrangement.point_at(Some(1), false));
         assert!(!arrangement.point_at(Some(1), false));
         assert_eq!(arrangement.pressed_tile(), None);
@@ -564,7 +655,7 @@ mod tests {
         let mut apps = [app(2), app(1)];
         apps[0].windows = vec![handle(1), handle(2)];
         apps[1].windows = vec![handle(3)];
-        let mut arrangement = arrange(&apps, 1200.0, 700.0, Theme::Dark, 96.0);
+        let mut arrangement = arrange(&apps, &[], 1200.0, 700.0, Theme::Dark, 96.0);
         arrangement.select_window(handle(3));
         assert_eq!(arrangement.selected, 2);
         arrangement.select_window(handle(9));
@@ -578,7 +669,7 @@ mod tests {
         for (index, app) in apps.iter_mut().enumerate() {
             app.windows = vec![handle(index); app.windows.len()];
         }
-        let arrangement = arrange(&apps, 1400.0, 1100.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&apps, &[], 1400.0, 1100.0, Theme::Dark, 96.0);
         let reads_in_order = arrangement
             .groups
             .windows(2)
@@ -598,12 +689,13 @@ mod tests {
             id: GUID::from_u128(number),
             name: format!("Desktop {number}"),
         };
-        let mut arrangement = arrange(&[app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
-        arrangement.start_drag(0, vec![listed(1), listed(2), listed(3)]);
+        let desktops = vec![listed(1), listed(2), listed(3)];
+        let mut arrangement = arrange(&[app(2)], &desktops, 1200.0, 700.0, Theme::Dark, 96.0);
+        arrangement.start_drag(0, desktops);
         let zones = &arrangement.drag.as_ref().unwrap().zones;
         let offered: Vec<GUID> = zones.iter().map(|zone| zone.desktop).collect();
         assert_eq!(offered, [2, 3].map(GUID::from_u128));
-        // Neither has windows, so they share the bar without overlapping
+        // Neither has windows, so they are strips that share a row without overlapping
         assert!(zones.iter().all(|zone| zone.is_strip));
         assert!(zones[0].area.right() < zones[1].area.x);
         assert!(zones[1].area.right() <= arrangement.width);
@@ -619,12 +711,46 @@ mod tests {
     }
 
     #[test]
+    fn desktops_without_windows_get_strips_between_the_groups_and_the_bar() {
+        let listed = |number: u128| Destination {
+            id: GUID::from_u128(number),
+            name: format!("Desktop {number}"),
+        };
+        let plain = arrange(&[app(2)], &[listed(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        assert!(plain.strips.is_empty());
+
+        let desktops = [listed(1), listed(2), listed(3)];
+        let mut arrangement = arrange(&[app(2)], &desktops, 1200.0, 700.0, Theme::Dark, 96.0);
+        let shown: Vec<GUID> = arrangement
+            .strips
+            .iter()
+            .map(|strip| strip.desktop)
+            .collect();
+        assert_eq!(shown, [2, 3].map(GUID::from_u128));
+        assert!(arrangement.height > plain.height && arrangement.height <= 700.0);
+        let strip = arrangement.strips[1].area;
+        assert!(
+            arrangement
+                .groups
+                .iter()
+                .all(|group| group.bottom() < strip.y)
+        );
+        assert!(strip.bottom() < arrangement.bar().unwrap().divider.y);
+
+        assert_eq!(arrangement.strip_at(strip.x + 1.0, strip.y + 1.0), Some(1));
+        assert_eq!(arrangement.strip_at(1.0, 1.0), None);
+        assert!(arrangement.point_at_strip(Some(1)));
+        assert!(!arrangement.point_at_strip(Some(1)));
+        assert_eq!(arrangement.bar().unwrap().title.text, "Switch to Desktop 3");
+    }
+
+    #[test]
     fn a_window_is_not_offered_the_desktop_it_is_on() {
         let listed = |number: u128| Destination {
             id: GUID::from_u128(number),
             name: String::new(),
         };
-        let arrangement = arrange(&[app(1)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let arrangement = arrange(&[app(1)], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         let offered = arrangement.destinations_for(0, vec![listed(1), listed(2)]);
         assert_eq!(offered, [listed(2)]);
         assert!(arrangement.destinations_for(5, vec![listed(1)]).is_empty());
@@ -632,7 +758,7 @@ mod tests {
 
     #[test]
     fn selecting_a_missing_tile_changes_nothing() {
-        let mut arrangement = arrange(&[app(2)], 1200.0, 700.0, Theme::Dark, 96.0);
+        let mut arrangement = arrange(&[app(2)], &[], 1200.0, 700.0, Theme::Dark, 96.0);
         arrangement.select(1);
         arrangement.select(5);
         assert_eq!(arrangement.selected, 1);

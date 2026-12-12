@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
-    GetLastActivePopup, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetLastActivePopup, GetShellWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, Result};
@@ -20,6 +20,7 @@ use windows::core::{BOOL, PWSTR, Result};
 use crate::app_info::{self, AppIcon};
 use crate::audio;
 use crate::desktops::{Desktop, Desktops};
+use crate::monitors;
 use crate::recency;
 use crate::settings::Settings;
 
@@ -130,6 +131,11 @@ fn windows_by_recency() -> Result<Vec<HWND>> {
     if settings.hides_anything() {
         windows.retain(|&window| !is_hidden(window, &settings));
     }
+    if settings.current_desktop_only
+        && let Ok(desktops) = Desktops::read()
+    {
+        windows.retain(|&window| !desktops.is_elsewhere(window));
+    }
     // Windows not used since Mosaic started come last and keep their front-to-back order
     windows.sort_by_key(|&window| Reverse(recency::last_active(window)));
     Ok(windows)
@@ -166,6 +172,14 @@ fn last_used(windows: &[HWND]) -> Option<HWND> {
 fn front_window() -> HWND {
     // SAFETY: this call takes no arguments
     root_owner(unsafe { GetForegroundWindow() })
+}
+
+/// Returns whether the window in front is an app that fills its monitor, which leaves out the
+/// desktop itself
+pub fn front_app_is_full_screen() -> bool {
+    // SAFETY: these calls take no arguments
+    let (front, desktop) = unsafe { (GetForegroundWindow(), GetShellWindow()) };
+    !front.is_invalid() && front != desktop && monitors::covers_its_monitor(front)
 }
 
 /// Returns the window at the top of a window's chain of owners

@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
 };
 
-use crate::attention;
+use crate::desktop::attention;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowState {

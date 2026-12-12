@@ -1,6 +1,6 @@
 //! The colors the switcher is drawn with
 
-use crate::theme::Theme;
+use crate::drawing::theme::Theme;
 
 // Written as 0xRRGGBBAA, like a CSS hex color with opacity
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::canvas::Canvas;
+use crate::drawing::canvas::Canvas;
 
 pub struct Overlay {
     window: HWND,

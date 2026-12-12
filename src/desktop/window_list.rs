@@ -17,12 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR, Result};
 
-use crate::app_info::{self, AppIcon};
-use crate::audio;
-use crate::desktops::{Desktop, Desktops};
-use crate::monitors;
-use crate::recency;
-use crate::settings::Settings;
+use crate::desktop::app_info::{self, AppIcon};
+use crate::desktop::audio;
+use crate::desktop::desktops::{Desktop, Desktops};
+use crate::desktop::monitors;
+use crate::desktop::recency;
+use crate::system::settings::Settings;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
 const UNKNOWN_APP: &str = "unknown";

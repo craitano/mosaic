@@ -11,8 +11,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Result, interface, w};
 
-use crate::desktops::{Desktops, Destination};
-use crate::registry;
+use crate::desktop::desktops::{Desktops, Destination};
+use crate::system::registry;
 
 const IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
 const DESKTOP_MANAGER_SERVICE: GUID = GUID::from_u128(0xC5E0CDCA_7B6E_41B2_9FC4_D93975CC467B);

@@ -7,7 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result};
 
-use crate::theme::Theme;
+use crate::drawing::theme::Theme;
 
 // These match the IDs in build/tray_icons.rs
 const DARK_ICON: usize = 101;

@@ -5,17 +5,17 @@ use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::core::GUID;
 
-use crate::app_info::AppIcon;
-use crate::desktops::{Desktop, Destination};
-use crate::menu::Menu;
-use crate::monitors::{MonitorIcon, Monitors};
-use crate::palette::Palette;
-use crate::recency;
-use crate::settings::Settings;
-use crate::shelves::{self, Group, Rect};
-use crate::theme::{self, Theme};
-use crate::window_list::{self, App};
-use crate::window_state::WindowState;
+use crate::desktop::app_info::AppIcon;
+use crate::desktop::desktops::{Desktop, Destination};
+use crate::desktop::monitors::{MonitorIcon, Monitors};
+use crate::desktop::recency;
+use crate::desktop::window_list::{self, App};
+use crate::desktop::window_state::WindowState;
+use crate::drawing::palette::Palette;
+use crate::drawing::theme::{self, Theme};
+use crate::layout::shelves::{self, Group, Rect};
+use crate::switcher::menu::Menu;
+use crate::system::settings::Settings;
 
 const PADDING: f32 = 20.0;
 // The space below the groups, holding the bar that describes the selected window

@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::shelves::Rect;
+use crate::layout::shelves::Rect;
 
 const MAX_WIDTH: f32 = 24.0;
 const MAX_HEIGHT: f32 = 14.0;

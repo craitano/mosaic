@@ -12,6 +12,7 @@ use crate::palette::Color;
 const FOLDER: &str = "Mosaic";
 const FILE: &str = "settings.ini";
 const PROGRAM_EXTENSION: &str = ".exe";
+const TRUE: &str = "true";
 // Written the first time the settings are opened, so the file explains itself
 const TEMPLATE: &str = "\
 # Mosaic settings. Changes apply the next time the switcher opens.
@@ -25,6 +26,12 @@ const TEMPLATE: &str = "\
 # The color of the selection outline, as #RRGGBB.
 # Without this line Mosaic uses the Windows accent color.
 # accent = #FF8A30
+
+# Show only the windows on the current virtual desktop.
+# CurrentDesktopOnly = true
+
+# Ignore Alt+Tab while a full-screen app such as a game is in front.
+# IgnoreAltTabInFullScreen = true
 ";
 
 #[derive(Debug, Default, PartialEq)]
@@ -32,6 +39,8 @@ pub struct Settings {
     // In lower case and without a program file's extension
     hidden: Vec<String>,
     pub accent: Option<Color>,
+    pub current_desktop_only: bool,
+    pub ignores_alt_tab_in_full_screen: bool,
 }
 
 impl Settings {
@@ -65,6 +74,10 @@ impl Settings {
             match name.trim().to_lowercase().as_str() {
                 "hide" if !value.is_empty() => settings.hidden.push(app_name(value)),
                 "accent" => settings.accent = color(value).or(settings.accent),
+                "currentdesktoponly" => settings.current_desktop_only = is_true(value),
+                "ignorealttabinfullscreen" => {
+                    settings.ignores_alt_tab_in_full_screen = is_true(value)
+                }
                 _ => {}
             }
         }
@@ -92,6 +105,11 @@ pub fn open_in_editor() {
 fn path() -> Option<PathBuf> {
     let app_data = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(app_data).join(FOLDER).join(FILE))
+}
+
+/// Returns whether a setting that is on or off is written as on
+fn is_true(written: &str) -> bool {
+    written.eq_ignore_ascii_case(TRUE)
 }
 
 /// Returns an app's name as the hide list compares it
@@ -139,8 +157,26 @@ mod tests {
     }
 
     #[test]
+    fn other_desktops_are_left_out_only_when_asked() {
+        let current_only = |text| Settings::parse(text).current_desktop_only;
+        assert!(current_only("CurrentDesktopOnly = True"));
+        assert!(!current_only("CurrentDesktopOnly = false"));
+        assert!(!current_only(
+            "CurrentDesktopOnly = true\nCurrentDesktopOnly = false"
+        ));
+    }
+
+    #[test]
+    fn alt_tab_is_ignored_in_full_screen_only_when_asked() {
+        let ignores = |text| Settings::parse(text).ignores_alt_tab_in_full_screen;
+        assert!(ignores("IgnoreAltTabInFullScreen = TRUE"));
+        assert!(!ignores("IgnoreAltTabInFullScreen = false"));
+        assert!(!ignores(""));
+    }
+
+    #[test]
     fn what_is_not_understood_is_ignored() {
-        let text = "accent = orange\nnonsense\ncolor = #112233\n# hide = Notepad\n";
+        let text = "accent = orange\nnonsense\ncolor = #112233\n# hide = Notepad\nCurrentDesktopOnly = maybe\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 }

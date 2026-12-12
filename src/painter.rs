@@ -2,7 +2,7 @@
 
 use windows::core::Result;
 
-use crate::arrange::{self, Arrangement, Drag, DropZone, Label, PRESSED_SCALE, TextStyle, Tile};
+use crate::arrange::{self, Arrangement, DropZone, Label, PRESSED_SCALE, TextStyle, Tile};
 use crate::canvas::{Canvas, Font};
 use crate::menu::{self, Action, Menu};
 use crate::monitors::MonitorIcon;
@@ -97,21 +97,38 @@ fn draw_menu(canvas: &Canvas, menu: &Menu, palette: Palette) {
     }
 }
 
-/// Draws the desktops that have no windows as places to drop a dragged window
-fn draw_strips(canvas: &Canvas, drag: &Drag, palette: Palette) {
-    let strips = drag.zones.iter().enumerate();
-    for (index, zone) in strips.filter(|(_, zone)| zone.is_strip) {
-        let text_area = inset(zone.area, MENU_TEXT_INSET);
-        if drag.target == Some(index) {
-            canvas.fill(zone.area, GROUP_RADIUS, palette.selection.faded(DROP_TINT));
-            canvas.outline(zone.area, GROUP_RADIUS, SELECTION_WIDTH, palette.selection);
-            let text = format!("{MOVE_TO}{}", zone.name);
+/// Draws the desktops that have no section, marking the one under the pointer or under a
+/// dragged window
+fn draw_strips(canvas: &Canvas, arrangement: &Arrangement) {
+    let palette = arrangement.palette;
+    let drag = arrangement.drag.as_ref();
+    let target = drag.and_then(|drag| drag.zones.get(drag.target?));
+    let target = target.filter(|zone| zone.is_strip).map(|zone| zone.desktop);
+    for (index, strip) in arrangement.strips.iter().enumerate() {
+        let text_area = inset(strip.area, MENU_TEXT_INSET);
+        if target == Some(strip.desktop) {
+            canvas.fill(strip.area, GROUP_RADIUS, palette.selection.faded(DROP_TINT));
+            canvas.outline(strip.area, GROUP_RADIUS, SELECTION_WIDTH, palette.selection);
+            let text = format!("{MOVE_TO}{}", strip.name);
             canvas.text(&text, Font::GroupName, text_area, palette.selection);
-        } else {
-            canvas.outline(zone.area, GROUP_RADIUS, RING_WIDTH, palette.divider);
-            let text = format!("{}{EMPTY}", zone.name);
-            canvas.text(&text, Font::GroupName, text_area, palette.secondary_text);
+            continue;
         }
+        canvas.fill(strip.area, GROUP_RADIUS, palette.group_background);
+        let hovered = arrangement.hovered_strip == Some(index);
+        if hovered {
+            canvas.fill(strip.area, GROUP_RADIUS, palette.hover);
+        }
+        let color = if hovered {
+            palette.text
+        } else {
+            palette.secondary_text
+        };
+        let text = if strip.known_empty {
+            format!("{}{EMPTY}", strip.name)
+        } else {
+            strip.name.clone()
+        };
+        canvas.text(&text, Font::GroupName, text_area, color);
     }
 }
 
@@ -281,11 +298,8 @@ fn draw_contents(canvas: &Canvas, arrangement: &Arrangement) -> Result<()> {
     if let Some(zone) = target {
         canvas.outline(zone.area, GROUP_RADIUS, SELECTION_WIDTH, palette.selection);
     }
-    let strips = arrangement.drag.as_ref();
-    if let Some(drag) = strips.filter(|drag| drag.zones.iter().any(|zone| zone.is_strip)) {
-        // While dragging, desktops with no windows take the bar's place
-        draw_strips(canvas, drag, palette);
-    } else if let Some(mut bar) = arrangement.bar() {
+    draw_strips(canvas, arrangement);
+    if let Some(mut bar) = arrangement.bar() {
         canvas.fill(bar.divider, 0.0, palette.divider);
         if let Some(state) = &bar.state {
             let width = canvas.text_width(state, Font::GroupName)?;

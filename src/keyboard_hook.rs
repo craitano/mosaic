@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WHEEL_DELTA, WM_KEYDOWN, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_TIMER,
 };
 
+use crate::settings::Settings;
 use crate::switcher::{self, Command};
+use crate::window_list;
 
 // A key code that no keyboard sends and no app acts on
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
@@ -124,6 +126,10 @@ fn handle(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     };
     if !switching {
+        if is_ignored_in_full_screen() {
+            // Tab is swallowed so that Windows' own switcher does not open in Mosaic's place
+            return VIRTUAL_KEY(key.vkCode as u16) == VK_TAB;
+        }
         send_mask_key();
     }
     SWITCHING.set(!matches!(command, Command::Commit | Command::Cancel));
@@ -131,6 +137,12 @@ fn handle(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
     switcher::send(command);
     // Alt going up is passed on so that no app is left thinking it is still held
     command != Command::Commit
+}
+
+/// Returns whether the user has asked for Alt+Tab to do nothing just now, because a full-screen
+/// app is in front
+fn is_ignored_in_full_screen() -> bool {
+    window_list::front_app_is_full_screen() && Settings::load().ignores_alt_tab_in_full_screen
 }
 
 /// Maps a key event to a switcher command

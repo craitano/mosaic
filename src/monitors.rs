@@ -7,7 +7,9 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromRect, MonitorFromWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, WINDOWPLACEMENT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, WINDOWPLACEMENT,
+};
 use windows::core::BOOL;
 
 use crate::shelves::Rect;
@@ -110,6 +112,33 @@ fn monitor_of(window: HWND) -> HMONITOR {
     }
 }
 
+/// Returns whether a window covers the whole of the monitor it is on, as a game or a video
+/// playing full screen does
+pub fn covers_its_monitor(window: HWND) -> bool {
+    let mut area = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `area` and `info` outlive the calls, and a stale window handle simply fails
+    let known = unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        // A maximized window reaches past its monitor's edges when the taskbar hides itself
+        !IsZoomed(window).as_bool()
+            && GetWindowRect(window, &mut area).is_ok()
+            && GetMonitorInfoW(monitor, &mut info).as_bool()
+    };
+    known && covers(&area, &info.rcMonitor)
+}
+
+/// Returns whether one rectangle reaches every edge of another
+fn covers(area: &RECT, monitor: &RECT) -> bool {
+    area.left <= monitor.left
+        && area.top <= monitor.top
+        && area.right >= monitor.right
+        && area.bottom >= monitor.bottom
+}
+
 fn to_rect(bounds: &RECT) -> Rect {
     Rect::new(
         bounds.left as f32,
@@ -149,6 +178,22 @@ mod tests {
         width: 1920.0,
         height: 1080.0,
     };
+
+    #[test]
+    fn a_window_covers_a_monitor_only_by_reaching_every_edge() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = rect(-1920, 0, 0, 1080);
+        assert!(covers(&monitor, &monitor));
+        assert!(covers(&rect(-1921, -1, 1, 1081), &monitor));
+        // A window that stops at the taskbar
+        assert!(!covers(&rect(-1920, 0, 0, 1032), &monitor));
+        assert!(!covers(&rect(0, 0, 1920, 1080), &monitor));
+    }
 
     #[test]
     fn two_monitors_side_by_side_fill_the_width_with_a_gap_between() {

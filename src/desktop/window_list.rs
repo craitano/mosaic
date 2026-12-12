@@ -11,9 +11,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
-    GetLastActivePopup, GetShellWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, Result};
 
@@ -25,6 +26,8 @@ use crate::desktop::recency;
 use crate::system::settings::Settings;
 
 const FRAME_HOST: &str = "ApplicationFrameHost";
+// The class of the window a Store app draws in, which sits inside a frame
+const STORE_APP_CONTENT: &str = "Windows.UI.Core.CoreWindow";
 const UNKNOWN_APP: &str = "unknown";
 
 /// A process's program name, and the program's path if it could be read
@@ -233,6 +236,10 @@ fn is_switchable(window: HWND, desktops: &Desktops) -> bool {
     if !visible || window_title(window).is_empty() {
         return false;
     }
+    // On another desktop a Store app's content leaves its frame and would be listed beside it
+    if is_store_app_content(window) {
+        return false;
+    }
 
     let forced_into_list = extended_style & WS_EX_APPWINDOW.0 != 0;
     let hidden_by_style = extended_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0;
@@ -312,11 +319,29 @@ fn app_process_id(window: HWND) -> u32 {
             LPARAM(&mut children as *mut _ as isize),
         )
     };
-    children
-        .into_iter()
+    let content = children.into_iter().chain(detached_content(window));
+    content
         .map(window_process_id)
         .find(|&process| process != frame_process)
         .unwrap_or(frame_process)
+}
+
+/// Returns the content window of a Store app's frame when it is not inside the frame, which is
+/// how Windows keeps it while the app is on another desktop
+fn detached_content(frame: HWND) -> Option<HWND> {
+    let title = window_title(frame);
+    let windows = top_level_windows().ok()?;
+    windows
+        .into_iter()
+        .find(|&window| is_store_app_content(window) && window_title(window) == title)
+}
+
+/// Returns whether this is the window a Store app draws in
+fn is_store_app_content(window: HWND) -> bool {
+    let mut buffer = [0u16; 64];
+    // SAFETY: the buffer outlives the call, and its slice gives Windows the length
+    let copied = unsafe { GetClassNameW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..copied as usize]) == STORE_APP_CONTENT
 }
 
 /// Reads a process's program name and path

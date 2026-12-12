@@ -152,6 +152,13 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
+/// Releases everything the switcher holds, including its drawing surfaces
+pub fn release_everything() {
+    // Windows faults the app if Direct2D is released while the process is shutting down, which
+    // is when a thread's own storage is dropped
+    drop(STATE.take());
+}
+
 /// Creates the hidden switcher window
 pub fn create() -> Result<()> {
     // SAFETY: `class` and the strings outlive their calls

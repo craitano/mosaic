@@ -48,6 +48,7 @@ fn main() -> Result<()> {
     recency::start();
     keyboard_hook::start();
     run_message_loop();
+    switcher::release_everything();
     Ok(())
 }
 

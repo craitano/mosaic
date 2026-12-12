@@ -23,11 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
-use crate::desktops::{Desktop, Desktops};
-use crate::monitors::Monitors;
+use crate::desktop::desktops::{Desktop, Desktops};
+use crate::desktop::monitors::Monitors;
+use crate::desktop::window_list;
+use crate::switcher::thumbnails::Thumbnail;
 use crate::switcher::{self, Command};
-use crate::thumbnails::Thumbnail;
-use crate::window_list;
 
 /// Shows a live, full-size picture of another window
 pub struct Peek {

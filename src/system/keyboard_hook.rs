@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WHEEL_DELTA, WM_KEYDOWN, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_TIMER,
 };
 
-use crate::settings::Settings;
+use crate::desktop::window_list;
 use crate::switcher::{self, Command};
-use crate::window_list;
+use crate::system::settings::Settings;
 
 // A key code that no keyboard sends and no app acts on
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);

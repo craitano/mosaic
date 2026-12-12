@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
-use crate::palette::Color;
+use crate::drawing::palette::Color;
 
 const PERSONALIZE_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");

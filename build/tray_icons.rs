@@ -13,7 +13,7 @@ const LIT_TILE: usize = 1;
 
 struct Theme {
     file_name: &'static str,
-    // These match the IDs in src/tray_icon.rs
+    // These match the IDs in src/system/tray_icon.rs
     resource_id: u32,
     plain: [u8; 3],
     lit: [u8; 3],

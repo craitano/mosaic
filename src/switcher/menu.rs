@@ -2,8 +2,8 @@
 
 use windows::core::GUID;
 
-use crate::desktops::Destination;
-use crate::shelves::Rect;
+use crate::desktop::desktops::Destination;
+use crate::layout::shelves::Rect;
 
 const WIDTH: f32 = 200.0;
 const PADDING: f32 = 4.0;

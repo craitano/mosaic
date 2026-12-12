@@ -1,5 +1,12 @@
 //! The switcher window, opened and driven by the keyboard hook
 
+pub mod closing;
+pub mod menu;
+pub mod navigation;
+pub mod overlay;
+pub mod peek;
+pub mod thumbnails;
+
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -34,21 +41,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Result, w};
 
-use crate::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
-use crate::attention;
-use crate::canvas::Canvas;
-use crate::closing;
-use crate::desktop_moves;
-use crate::menu::{Action, Menu};
-use crate::navigation;
-use crate::overlay::Overlay;
-use crate::painter;
-use crate::peek::Peek;
-use crate::recency;
-use crate::shelves::{self, Rect};
-use crate::theme::Theme;
-use crate::thumbnails::Thumbnail;
-use crate::window_list::{self, App};
+use crate::desktop::attention;
+use crate::desktop::desktop_moves;
+use crate::desktop::recency;
+use crate::desktop::window_list::{self, App};
+use crate::drawing::canvas::Canvas;
+use crate::drawing::painter;
+use crate::drawing::theme::Theme;
+use crate::layout::arrange::{self, Arrangement, PRESSED_SCALE, Tile};
+use crate::layout::shelves::{self, Rect};
+use menu::{Action, Menu};
+use overlay::Overlay;
+use peek::Peek;
+use thumbnails::Thumbnail;
 
 const COMMAND_MESSAGE: u32 = WM_APP + 1;
 const COMMANDS: [Command; 6] = [

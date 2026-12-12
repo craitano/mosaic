@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::core::{GUID, Result, w};
 
-use crate::registry;
+use crate::system::registry;
 
 // Where Windows keeps the desktops' order and names, in a format it does not document
 const DESKTOPS_KEY: &str =

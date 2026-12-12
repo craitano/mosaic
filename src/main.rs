@@ -2,37 +2,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app_info;
-mod arrange;
-mod attention;
-mod audio;
-mod canvas;
-mod closing;
-mod desktop_moves;
-mod desktops;
-mod keyboard_hook;
-mod menu;
-mod monitors;
-mod navigation;
-mod overlay;
-mod painter;
-mod palette;
-mod peek;
-mod recency;
-mod registry;
-mod settings;
-mod shelves;
-mod single_instance;
-mod startup;
+mod desktop;
+mod drawing;
+mod layout;
 mod switcher;
-mod theme;
-mod thumbnails;
-mod tray;
-mod tray_icon;
-mod window_list;
-mod window_state;
+mod system;
 
-use single_instance::SingleInstance;
+use desktop::recency;
+use system::single_instance::SingleInstance;
+use system::{keyboard_hook, tray};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use windows::core::{PCWSTR, w};
 
-use crate::registry;
+use crate::system::registry;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 // Where Windows notes the startup apps the user turned off in Settings or Task Manager, in a

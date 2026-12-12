@@ -4,8 +4,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_1, VK_9, VK_DOWN, VK_LEFT, VK_Q, VK_RIGHT, VK_TAB, VK_UP,
 };
 
-use crate::arrange::Tile;
-use crate::shelves::Rect;
+use crate::layout::arrange::Tile;
+use crate::layout::shelves::Rect;
 
 // How much being off to the side counts against a tile when an arrow key picks the next one
 const SIDEWAYS_WEIGHT: f32 = 3.0;

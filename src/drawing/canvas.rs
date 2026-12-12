@@ -34,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
-use crate::app_info::AppIcon;
-use crate::palette::Color;
-use crate::shelves::Rect;
+use crate::desktop::app_info::AppIcon;
+use crate::drawing::palette::Color;
+use crate::layout::shelves::Rect;
 
 const MAX_COLOR_PART: f32 = 255.0;
 const TEXT: PCWSTR = w!("Segoe UI Variable Text");

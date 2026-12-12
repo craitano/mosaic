@@ -2,12 +2,12 @@
 
 use windows::core::Result;
 
-use crate::arrange::{self, Arrangement, DropZone, Label, PRESSED_SCALE, TextStyle, Tile};
-use crate::canvas::{Canvas, Font};
-use crate::menu::{self, Action, Menu};
-use crate::monitors::MonitorIcon;
-use crate::palette::{Color, Palette};
-use crate::shelves::{self, Rect};
+use crate::desktop::monitors::MonitorIcon;
+use crate::drawing::canvas::{Canvas, Font};
+use crate::drawing::palette::{Color, Palette};
+use crate::layout::arrange::{self, Arrangement, DropZone, Label, PRESSED_SCALE, TextStyle, Tile};
+use crate::layout::shelves::{self, Rect};
+use crate::switcher::menu::{self, Action, Menu};
 
 const GROUP_RADIUS: f32 = 8.0;
 const THUMBNAIL_RADIUS: f32 = 4.0;
@@ -403,7 +403,7 @@ mod tests {
     use windows::Win32::Foundation::HWND;
 
     use super::*;
-    use crate::window_state::WindowState;
+    use crate::desktop::window_state::WindowState;
 
     fn tile(width: f32, height: f32, administrator: bool) -> Tile {
         Tile {

@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, w};
 
-use crate::palette::Color;
+use crate::drawing::palette::Color;
 
 const FOLDER: &str = "Mosaic";
 const FILE: &str = "settings.ini";

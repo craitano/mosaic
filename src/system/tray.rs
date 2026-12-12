@@ -18,11 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::keyboard_hook;
-use crate::settings;
-use crate::startup;
-use crate::theme::Theme;
-use crate::tray_icon;
+use crate::drawing::theme::Theme;
+use crate::system::keyboard_hook;
+use crate::system::settings;
+use crate::system::startup;
+use crate::system::tray_icon;
 
 const ICON_ID: u32 = 1;
 const CALLBACK_MESSAGE: u32 = WM_APP + 1;
